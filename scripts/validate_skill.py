@@ -376,12 +376,12 @@ def check_flow(
         return result
 
     result.table_found = True
-    step_index = column_index(table.header, "步骤")
+    step_index = column_index(table.header, "运转步骤")
     action_index = column_index(table.header, "做什么")
     criteria_index = column_index(table.header, criteria_keyword)
 
     for label, index in (
-        ("步骤", step_index),
+        ("运转步骤", step_index),
         ("做什么", action_index),
         (criteria_keyword, criteria_index),
     ):
@@ -402,7 +402,7 @@ def check_flow(
         criteria = cell(cells, criteria_index)
 
         if not step:
-            report.error(f"流程表第 {line_no} 行“步骤”为空")
+            report.error(f"流程表第 {line_no} 行“运转步骤”为空")
         if not action:
             report.error(f"流程表第 {line_no} 行“做什么”为空")
         if not criteria:
