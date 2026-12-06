@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""校验团队技能是否符合“技能名 + 是什么/为什么/怎么做”固定结构与验收条件要求。
+"""校验团队技能是否符合“技能名 + 是什么/为什么/怎么做”固定结构、验收条件与转向条件要求。
 
 结构约定：
 - 一个 H1 文档标题（技能名）；
@@ -9,12 +9,17 @@
 
 除了结构检查，还会检查：
 - 文档标题是否与 name 一致；
-- description 是否写了触发短语与排除边界，是否含至少 2 个引号触发短语，
-  以及是否超过 1024 字符；
-- 流程是否每一步都有可观察的验收条件与可执行信号；
-- 四环节（Guides/Action/Sensors/Steering）是否齐全；
-- 五段是否各司其职：为什么写清受益者/场景/问题/价值，流程有停止条件，
-  约束只写硬约束，跨章节（含表格单元格）是否有重复表述；
+- description 是否写了触发短语与排除边界，是否含至少 3 个引号触发短语，
+  以及是否超过 1024 字符；排除场景数量由人工按验收条件判断；
+- 流程表头是否四列齐全并标注 Guides/Action/Sensors/Steering，缺标注报错；
+- 流程是否每一步都有可观察的验收条件、可执行信号与转向条件；
+- 四环节是否齐全，按列映射：运转步骤=Guides、做什么=Action、
+  验收条件=Sensors、转向条件=Steering；表后另有全局转向规则；
+- 五段是否各司其职：是什么是否包含输入/输出与调用方式，为什么写清
+  受益者/场景/问题/价值，流程有全局转向规则，约束只写硬约束，
+  跨章节（含表格单元格）是否有重复表述；
+- 资源引用是否存在、是否在“是什么”的“工具/资源”中列出，
+  以及是否存在未引用文件；
 - 正文是否超过 500 行 / 约 5000 token 的拐点。
 
 注意：本脚本是结构烟雾测试，不替代对语义质量的人工判断。
@@ -64,6 +69,7 @@ SENSOR_SIGNAL_MARKERS = (
     "非空",
     "为空",
     "包含",
+    "不含",
     "计数",
     "全部",
     "≥",
@@ -91,7 +97,10 @@ CORRECTION_MARKERS = (
     "停止",
     "升级",
 )
-STOP_MARKERS = ("停止", "终止", "升级", "放弃")
+STEERING_BRANCHES = ("正常终止", "异常终止", "重试", "修正", "升级")
+GLOBAL_STEERING_RE = re.compile(
+    r"^\s*(?:\*\*)?全局转向规则(?:\*\*)?\s*[：:]"
+)
 BENEFICIARY_MARKERS = (
     "用户",
     "团队",
@@ -190,7 +199,11 @@ class Table:
 @dataclass
 class FlowResult:
     steps: int = 0
-    table_found: bool = False
+    guides_ok: bool = False
+    action_ok: bool = False
+    sensors_ok: bool = False
+    steering_cells_ok: bool = False
+    global_steering_ok: bool = False
 
 
 def parse_frontmatter(lines: List[str]) -> Tuple[Dict[str, str], int]:
@@ -352,43 +365,155 @@ def has_observable_signal(text: str) -> bool:
     )
 
 
+def check_global_steering_rules(
+    lines: List[str],
+    table: Table,
+    first_line_no: int,
+    report: Report,
+) -> bool:
+    """检查流程表之后是否紧跟全局转向规则，并检查五类分支是否齐全。"""
+    steer_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if GLOBAL_STEERING_RE.match(line)
+        ),
+        None,
+    )
+    if steer_index is None:
+        legacy_block = any(
+            re.match(
+                r"^\s*(?:\*\*)?(?:停止条件|转向条件)(?:\*\*)?\s*[：:]",
+                line,
+            )
+            for line in lines
+        )
+        if legacy_block:
+            report.error(
+                "### 流程 旧段名“停止条件/转向条件”已废弃，"
+                "请改为“**全局转向规则**：”"
+            )
+        else:
+            report.error(
+                "### 流程 缺少“**全局转向规则**：”段"
+                "（流程表后必须紧跟全局转向规则）"
+            )
+        return False
+
+    table_end_index = max(
+        (line_no for _, line_no in table.rows), default=table.line_no
+    ) - first_line_no
+    if steer_index <= table_end_index:
+        report.error("### 流程 全局转向规则必须写在流程表之后")
+        return False
+
+    between = [
+        index
+        for index in range(table_end_index + 1, steer_index)
+        if lines[index].strip()
+        and not lines[index].strip().startswith("<!--")
+    ]
+    if between:
+        report.warn(
+            f"### 流程 全局转向规则未紧跟流程表（中间有 {len(between)} 行其他内容）"
+        )
+
+    remainder = GLOBAL_STEERING_RE.sub("", lines[steer_index]).strip()
+    extra_lines: List[str] = []
+    for line in lines[steer_index + 1:]:
+        stripped = line.strip()
+        if not stripped:
+            if extra_lines:
+                break
+            continue
+        if stripped.startswith("#") or re.match(
+            r"^\*\*[^*]+\*\*\s*[：:]", stripped
+        ):
+            break
+        extra_lines.append(stripped)
+    block_text = "\n".join([remainder] + extra_lines)
+    if not block_text.strip():
+        report.error("### 流程 全局转向规则段为空")
+        return False
+
+    missing = [
+        branch for branch in STEERING_BRANCHES if branch not in block_text
+    ]
+    if missing:
+        report.error(
+            "### 流程 全局转向规则未涵盖："
+            + "、".join(missing)
+            + "（应包含正常终止、异常终止、重试、修正、升级）"
+        )
+        return False
+    return True
+
+
 def check_flow(
     lines: List[str], first_line_no: int, report: Report
 ) -> FlowResult:
     result = FlowResult()
+    if any("四环节映射" in line for line in lines):
+        report.warn(
+            "### 流程 表头已标注四环节，请删除“四环节映射”行"
+        )
     tables = parse_tables(lines, first_line_no)
     table: Optional[Table] = None
-    criteria_keyword = "验收条件"
     for candidate in tables:
         if any("验收条件" in name for name in candidate.header):
             table = candidate
-            criteria_keyword = "验收条件"
-            break
-        if any("验收标准" in name for name in candidate.header):
-            table = candidate
-            criteria_keyword = "验收标准"
             break
 
     if table is None:
-        report.error(
-            "### 流程 未找到包含“验收条件”（或“验收标准”）列的表"
+        legacy_header = any(
+            any("验收标准" in name for name in candidate.header)
+            for candidate in tables
         )
+        if legacy_header:
+            report.error(
+                "### 流程 表头“验收标准”已废弃，请改用“验收条件”"
+            )
+        else:
+            report.error("### 流程 未找到包含“验收条件”列的表")
         return result
 
-    result.table_found = True
     step_index = column_index(table.header, "运转步骤")
     action_index = column_index(table.header, "做什么")
-    criteria_index = column_index(table.header, criteria_keyword)
+    criteria_index = column_index(table.header, "验收条件")
+    steering_index = column_index(table.header, "转向条件")
 
-    for label, index in (
-        ("运转步骤", step_index),
-        ("做什么", action_index),
-        (criteria_keyword, criteria_index),
+    label_ok = {
+        "Guides": True,
+        "Action": True,
+        "Sensors": True,
+        "Steering": True,
+    }
+    for label, link, index in (
+        ("运转步骤", "Guides", step_index),
+        ("做什么", "Action", action_index),
+        ("验收条件", "Sensors", criteria_index),
+        ("转向条件", "Steering", steering_index),
     ):
         if index is None:
             report.error(f"### 流程 表头缺少“{label}”列")
+            label_ok[link] = False
+        elif link.lower() not in table.header[index].lower():
+            report.error(
+                f"### 流程 表头“{label}”未标注对应环节“{link}”"
+                f"（应写成“{label}（{link}）”），缺标注不通过"
+            )
+            label_ok[link] = False
 
-    if step_index is None or action_index is None or criteria_index is None:
+    result.global_steering_ok = check_global_steering_rules(
+        lines, table, first_line_no, report
+    )
+
+    if (
+        step_index is None
+        or action_index is None
+        or criteria_index is None
+        or steering_index is None
+    ):
         result.steps = len(table.rows)
         return result
 
@@ -396,41 +521,60 @@ def check_flow(
         report.error("### 流程 表没有数据行")
         return result
 
+    guides_ok = label_ok["Guides"]
+    action_ok = label_ok["Action"]
+    sensors_ok = label_ok["Sensors"]
+    steering_cells_ok = label_ok["Steering"]
     for cells, line_no in table.rows:
         step = cell(cells, step_index)
         action = cell(cells, action_index)
         criteria = cell(cells, criteria_index)
+        steering = cell(cells, steering_index)
 
         if not step:
             report.error(f"流程表第 {line_no} 行“运转步骤”为空")
+            guides_ok = False
         if not action:
             report.error(f"流程表第 {line_no} 行“做什么”为空")
-        if not criteria:
+            action_ok = False
+        if not steering:
+            report.error(f"流程表第 {line_no} 行“转向条件”为空")
+            steering_cells_ok = False
+        elif steering in ("-", "—", "无", "略"):
             report.error(
-                f"流程表第 {line_no} 行“{criteria_keyword}”为空"
+                f"流程表第 {line_no} 行“转向条件”是占位值：{steering}"
             )
+            steering_cells_ok = False
+        if not criteria:
+            report.error(f"流程表第 {line_no} 行“验收条件”为空")
+            sensors_ok = False
             continue
         if criteria in ("-", "—", "无", "略"):
             report.error(
-                f"流程表第 {line_no} 行“{criteria_keyword}”是占位值：{criteria}"
+                f"流程表第 {line_no} 行“验收条件”是占位值：{criteria}"
             )
+            sensors_ok = False
         if len(criteria) < 8:
             report.warn(
-                f"流程表第 {line_no} 行“{criteria_keyword}”过短，可能无法观察：{criteria}"
+                f"流程表第 {line_no} 行“验收条件”过短，可能无法观察：{criteria}"
             )
         vague = [word for word in VAGUE_WORDS if word in criteria]
         if vague:
             report.warn(
-                f"流程表第 {line_no} 行“{criteria_keyword}”含不可判定词 "
+                f"流程表第 {line_no} 行“验收条件”含不可判定词 "
                 + "、".join(vague)
                 + "，请改为可观察标准"
             )
         if not has_observable_signal(criteria):
             report.warn(
-                f"流程表第 {line_no} 行“{criteria_keyword}”未出现可执行信号"
+                f"流程表第 {line_no} 行“验收条件”未出现可执行信号"
                 "（退出码/存在/非空/计数/包含/≥/≤ 等），请补充可机器判断的标准"
             )
 
+    result.guides_ok = guides_ok
+    result.action_ok = action_ok
+    result.sensors_ok = sensors_ok
+    result.steering_cells_ok = steering_cells_ok
     result.steps = len(table.rows)
     if result.steps < 3:
         report.error(f"### 流程 仅 {result.steps} 步，至少 3 步")
@@ -450,7 +594,7 @@ def check_resources(
         if not (skill_dir / ref).exists():
             report.error(f"资源引用不存在：{ref}")
         elif what_text and ref not in what_text:
-            report.warn(
+            report.error(
                 f"资源未在“是什么”的“工具/资源”中列出：{ref}"
             )
 
@@ -465,7 +609,7 @@ def check_resources(
                 continue
             rel = file.relative_to(skill_dir).as_posix()
             if rel not in refs:
-                report.warn(f"资源文件未被正文引用：{rel}")
+                report.error(f"资源文件未被正文引用：{rel}")
 
 
 def normalize_fragment(text: str) -> str:
@@ -513,6 +657,11 @@ def check_what_section(lines: List[str], report: Report) -> None:
     text = "\n".join(lines)
     if not any(marker in text for marker in ("要素", "连接关系", "角色")):
         report.note("## 是什么 建议以要素与连接关系为主（见参考文档“五段分工”）")
+    if "调用方式" not in text:
+        report.note(
+            "## 是什么 建议增加“调用方式”要素"
+            "（模型自动触发 / 用户显式调用）"
+        )
 
 
 def check_why_section(lines: List[str], report: Report) -> None:
@@ -527,12 +676,6 @@ def check_why_section(lines: List[str], report: Report) -> None:
     ):
         if not any(marker in text for marker in markers):
             report.warn(f"## 为什么 未说明{label}")
-
-
-def check_flow_stop(lines: List[str], report: Report) -> None:
-    text = "\n".join(lines)
-    if not any(marker in text for marker in STOP_MARKERS):
-        report.warn("### 流程 未写明停止条件（停止/升级/终止）")
 
 
 def check_constraints_soft(lines: List[str], report: Report) -> None:
@@ -603,11 +746,11 @@ def validate(skill_dir: Path, strict: bool) -> int:
                 "description 可进一步用“当用户提到……”写具体触发短语"
             )
         if not any(marker in description for marker in EXCLUSION_MARKERS):
-            report.warn("description 未写明“不用于/不适用”等排除范围")
+            report.warn("description 未写明“不要用于/不适用”等排除范围")
         quoted = QUOTED_RE.findall(description)
-        if len(quoted) < 2:
+        if len(quoted) < 3:
             report.warn(
-                "description 具体触发短语不足 2 个；"
+                "description 具体触发短语不足 3 个；"
                 "建议用引号列出“当用户说……”的短语"
             )
         if len(description) > 1024:
@@ -704,7 +847,6 @@ def validate(skill_dir: Path, strict: bool) -> int:
 
     section_contents: Dict[str, List[str]] = {}
     what_text = ""
-    guides_ok = False
     what = find_h2("是什么")
     if what is None:
         pass
@@ -719,7 +861,6 @@ def validate(skill_dir: Path, strict: bool) -> int:
             if keyword not in joined:
                 report.warn(f"## 是什么 未说明“{keyword}”")
         check_what_section(content, report)
-        guides_ok = "输入" in joined and "输出" in joined
 
     why = find_h2("为什么")
     if why is not None:
@@ -734,18 +875,15 @@ def validate(skill_dir: Path, strict: bool) -> int:
         (heading for heading in h3s if heading.title == "流程"), None
     )
     flow_result = FlowResult()
-    steering_ok = False
     if flow is not None:
         content = section_lines(lines, headings, flow, 3)
         section_contents["流程"] = content
         if not meaningful_lines(content):
             report.error("### 流程 为空")
-        steering_ok = any(
+        if not any(
             marker in "\n".join(content) for marker in CORRECTION_MARKERS
-        )
-        if not steering_ok:
+        ):
             report.warn("### 流程 未写明验收失败后的修正/重验闭环")
-        check_flow_stop(content, report)
         flow_result = check_flow(content, flow.line_no + 1, report)
 
     constraints = next(
@@ -785,19 +923,22 @@ def validate(skill_dir: Path, strict: bool) -> int:
     if line_count > MAX_LINES:
         report.warn(
             f"正文 {line_count} 行，超过 {MAX_LINES} 行拐点；"
-            "先查四环节缺失与膨胀，再考虑拆分"
+            "先查四环节缺失与膨胀，再给出拆分结论并复验"
         )
     if estimated_tokens > MAX_TOKENS:
         report.warn(
             f"正文约 {estimated_tokens} token，超过 {MAX_TOKENS} token 拐点；"
-            "先查四环节，再按独立触发器拆分"
+            "先查四环节，再给出拆分结论并复验"
         )
 
     phases = {
-        "Guides": guides_ok,
-        "Action": flow_result.steps > 0,
-        "Sensors": flow_result.table_found,
-        "Steering": steering_ok,
+        "Guides": flow_result.guides_ok,
+        "Action": flow_result.action_ok,
+        "Sensors": flow_result.sensors_ok,
+        "Steering": (
+            flow_result.steering_cells_ok
+            and flow_result.global_steering_ok
+        ),
     }
     phase_score = sum(1 for value in phases.values() if value)
     missing_phases = [
