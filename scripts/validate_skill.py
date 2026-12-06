@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""校验团队技能是否符合“技能名 + 是什么/为什么/怎么做”固定结构与验收条件要求。
+
+结构约定：
+- 一个 H1 文档标题（技能名）；
+- H2 主章节依次为 是什么、为什么、怎么做；
+- 怎么做 下的 H3 子节依次为 流程、约束、规则。
+
+除了结构检查，还会检查：
+- 文档标题是否与 name 一致；
+- description 是否写了触发短语与排除边界，是否含至少 2 个引号触发短语，
+  以及是否超过 1024 字符；
+- 流程是否每一步都有可观察的验收条件与可执行信号；
+- 四环节（Guides/Action/Sensors/Steering）是否齐全；
+- 五段是否各司其职：为什么写清受益者/场景/问题/价值，流程有停止条件，
+  约束只写硬约束，跨章节（含表格单元格）是否有重复表述；
+- 正文是否超过 500 行 / 约 5000 token 的拐点。
+
+注意：本脚本是结构烟雾测试，不替代对语义质量的人工判断。
+
+用法:
+    python validate_skill.py <技能目录> [更多技能目录...]
+    python validate_skill.py <技能目录> --strict
+
+退出码:
+    0 通过（可能有警告）
+    1 有错误，或使用 --strict 时存在警告
+    2 技能目录或 SKILL.md 无法读取
+"""
+
+import argparse
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+REQUIRED_H2 = ("是什么", "为什么", "怎么做")
+REQUIRED_H3 = ("流程", "约束", "规则")
+KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+QUOTED_RE = re.compile(r"[“\"]([^”\"]{2,})[”\"]")
+VAGUE_WORDS = (
+    "做好",
+    "合理",
+    "尽量",
+    "视情况",
+    "酌情",
+    "适当",
+    "差不多",
+    "良好",
+    "优秀",
+)
+RESOURCE_RE = re.compile(
+    r"(?:assets|references|scripts)/[^\s`\"'“”‘’（）()、，。；：:,]+"
+)
+PLACEHOLDER_MARKERS = ("{{", "}}", "TODO", "TBD", "待补充")
+EXCLUSION_MARKERS = ("不用于", "不适用", "不要用于", "不处理", "禁止用于")
+TRIGGER_MARKERS = ("适用于", "用于", "触发", "当用户", "需要")
+WHEN_MARKERS = ("当用户", "当需要", "时使用", "时调用")
+SENSOR_SIGNAL_MARKERS = (
+    "退出码",
+    "存在",
+    "非空",
+    "为空",
+    "包含",
+    "计数",
+    "全部",
+    "≥",
+    ">=",
+    "≤",
+    "<=",
+    "==",
+    "不超过",
+    "至少",
+    "至多",
+    "无冲突",
+    "字段",
+)
+SENSOR_SIGNAL_PATTERNS = (
+    re.compile(r"\d+\s*[-~～至到]\s*\d+"),
+    re.compile(r"\d+\s*(?:个|条|项|字|行|份|次|步|字段|文件|目录)"),
+    re.compile(r"[<>≤≥]=?\s*\d+"),
+)
+CORRECTION_MARKERS = (
+    "修正",
+    "重跑",
+    "重新验收",
+    "回到",
+    "自纠正",
+    "停止",
+    "升级",
+)
+STOP_MARKERS = ("停止", "终止", "升级", "放弃")
+BENEFICIARY_MARKERS = (
+    "用户",
+    "团队",
+    "开发",
+    "测试",
+    "作者",
+    "角色",
+    "谁",
+    "受益",
+)
+SCENARIO_MARKERS = (
+    "场景",
+    "触发",
+    "新增",
+    "修改",
+    "评审",
+    "交接",
+    "进入",
+    "开始前",
+    "使用时",
+)
+PROBLEM_MARKERS = (
+    "问题",
+    "痛点",
+    "失败",
+    "代价",
+    "风险",
+    "返工",
+    "蔓延",
+    "失控",
+    "负担",
+    "模糊",
+)
+VALUE_MARKERS = (
+    "可预测",
+    "一致",
+    "可维护",
+    "可复用",
+    "可监控",
+    "安全",
+    "可用",
+    "扩展",
+    "性能",
+    "成本",
+    "效率",
+    "质量",
+    "准确",
+    "稳定",
+    "完整",
+    "正交",
+    "单一",
+    "追溯",
+    "降低",
+    "提升",
+    "减少",
+    "避免",
+    "复用",
+)
+SOFT_CONSTRAINT_WORDS = ("建议", "尽量", "最好", "酌情", "视情况")
+
+MAX_LINES = 500
+MAX_TOKENS = 5000
+
+
+@dataclass
+class Report:
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    def error(self, message: str) -> None:
+        self.errors.append(message)
+
+    def warn(self, message: str) -> None:
+        self.warnings.append(message)
+
+    def note(self, message: str) -> None:
+        self.notes.append(message)
+
+
+@dataclass
+class Heading:
+    level: int
+    title: str
+    index: int
+    line_no: int
+
+
+@dataclass
+class Table:
+    header: List[str]
+    rows: List[Tuple[List[str], int]]
+    line_no: int
+
+
+@dataclass
+class FlowResult:
+    steps: int = 0
+    table_found: bool = False
+
+
+def parse_frontmatter(lines: List[str]) -> Tuple[Dict[str, str], int]:
+    """解析 YAML frontmatter，返回（字段，frontmatter 结束后的行号）。"""
+    if not lines or lines[0].strip() != "---":
+        return {}, 0
+    end = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            end = index
+            break
+    if end is None:
+        return {}, 0
+
+    data: Dict[str, str] = {}
+    current: Optional[str] = None
+    for line in lines[1:end]:
+        if not line.strip():
+            continue
+        if line[:1].isspace() and current:
+            data[current] = (data[current] + " " + line.strip()).strip()
+            continue
+        if ":" in line:
+            key, value = line.split(":", 1)
+            current = key.strip()
+            data[current] = value.strip().strip("\"'")
+    return data, end + 1
+
+
+def parse_headings(lines: List[str]) -> List[Heading]:
+    headings: List[Heading] = []
+    in_fence = False
+    for index, line in enumerate(lines):
+        if re.match(r"^\s*(```|~~~)", line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if match:
+            headings.append(
+                Heading(
+                    level=len(match.group(1)),
+                    title=match.group(2).strip(),
+                    index=index,
+                    line_no=index + 1,
+                )
+            )
+    return headings
+
+
+def section_lines(
+    lines: List[str], headings: List[Heading], heading: Heading, stop_level: int
+) -> List[str]:
+    """返回章节正文：从标题下一行到下一个同级或更高级标题之间。"""
+    end = len(lines)
+    for other in headings:
+        if other.index > heading.index and other.level <= stop_level:
+            end = other.index
+            break
+    return lines[heading.index + 1:end]
+
+
+def meaningful_lines(lines: List[str]) -> List[str]:
+    result: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("<!--"):
+            continue
+        if re.fullmatch(r"[-*_]{3,}", stripped):
+            continue
+        result.append(stripped)
+    return result
+
+
+def count_bullets(lines: List[str]) -> int:
+    return sum(1 for line in lines if re.match(r"^\s*[-*+]\s+\S", line))
+
+
+def count_numbered(lines: List[str]) -> int:
+    return sum(1 for line in lines if re.match(r"^\s*\d+[.、]\s+\S", line))
+
+
+def estimate_tokens(text: str) -> int:
+    """粗略估算 token：中文按 1 字 1 token，其余非空白字符按 4 字 1 token。"""
+    chinese = len(re.findall(r"[一-鿿]", text))
+    rest = len(re.sub(r"[一-鿿\s]", "", text))
+    return chinese + (rest + 3) // 4
+
+
+def split_row(line: str) -> List[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def is_separator(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped.startswith("|"):
+        return False
+    cells = split_row(stripped)
+    if not cells:
+        return False
+    return all(
+        re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in cells
+    )
+
+
+def parse_tables(lines: List[str], base_line_no: int) -> List[Table]:
+    tables: List[Table] = []
+    index = 0
+    while index < len(lines):
+        if (
+            lines[index].strip().startswith("|")
+            and index + 1 < len(lines)
+            and is_separator(lines[index + 1])
+        ):
+            header = split_row(lines[index])
+            rows: List[Tuple[List[str], int]] = []
+            row_index = index + 2
+            while (
+                row_index < len(lines)
+                and lines[row_index].strip().startswith("|")
+            ):
+                rows.append(
+                    (split_row(lines[row_index]), base_line_no + row_index)
+                )
+                row_index += 1
+            tables.append(
+                Table(header=header, rows=rows, line_no=base_line_no + index)
+            )
+            index = row_index
+        else:
+            index += 1
+    return tables
+
+
+def column_index(header: List[str], keyword: str) -> Optional[int]:
+    for index, name in enumerate(header):
+        if keyword in name:
+            return index
+    return None
+
+
+def cell(row: List[str], index: Optional[int]) -> str:
+    if index is None or index >= len(row):
+        return ""
+    return row[index].strip()
+
+
+def has_observable_signal(text: str) -> bool:
+    return any(marker in text for marker in SENSOR_SIGNAL_MARKERS) or any(
+        pattern.search(text) for pattern in SENSOR_SIGNAL_PATTERNS
+    )
+
+
+def check_flow(
+    lines: List[str], first_line_no: int, report: Report
+) -> FlowResult:
+    result = FlowResult()
+    tables = parse_tables(lines, first_line_no)
+    table: Optional[Table] = None
+    criteria_keyword = "验收条件"
+    for candidate in tables:
+        if any("验收条件" in name for name in candidate.header):
+            table = candidate
+            criteria_keyword = "验收条件"
+            break
+        if any("验收标准" in name for name in candidate.header):
+            table = candidate
+            criteria_keyword = "验收标准"
+            break
+
+    if table is None:
+        report.error(
+            "### 流程 未找到包含“验收条件”（或“验收标准”）列的表"
+        )
+        return result
+
+    result.table_found = True
+    step_index = column_index(table.header, "步骤")
+    action_index = column_index(table.header, "做什么")
+    criteria_index = column_index(table.header, criteria_keyword)
+
+    for label, index in (
+        ("步骤", step_index),
+        ("做什么", action_index),
+        (criteria_keyword, criteria_index),
+    ):
+        if index is None:
+            report.error(f"### 流程 表头缺少“{label}”列")
+
+    if step_index is None or action_index is None or criteria_index is None:
+        result.steps = len(table.rows)
+        return result
+
+    if not table.rows:
+        report.error("### 流程 表没有数据行")
+        return result
+
+    for cells, line_no in table.rows:
+        step = cell(cells, step_index)
+        action = cell(cells, action_index)
+        criteria = cell(cells, criteria_index)
+
+        if not step:
+            report.error(f"流程表第 {line_no} 行“步骤”为空")
+        if not action:
+            report.error(f"流程表第 {line_no} 行“做什么”为空")
+        if not criteria:
+            report.error(
+                f"流程表第 {line_no} 行“{criteria_keyword}”为空"
+            )
+            continue
+        if criteria in ("-", "—", "无", "略"):
+            report.error(
+                f"流程表第 {line_no} 行“{criteria_keyword}”是占位值：{criteria}"
+            )
+        if len(criteria) < 8:
+            report.warn(
+                f"流程表第 {line_no} 行“{criteria_keyword}”过短，可能无法观察：{criteria}"
+            )
+        vague = [word for word in VAGUE_WORDS if word in criteria]
+        if vague:
+            report.warn(
+                f"流程表第 {line_no} 行“{criteria_keyword}”含不可判定词 "
+                + "、".join(vague)
+                + "，请改为可观察标准"
+            )
+        if not has_observable_signal(criteria):
+            report.warn(
+                f"流程表第 {line_no} 行“{criteria_keyword}”未出现可执行信号"
+                "（退出码/存在/非空/计数/包含/≥/≤ 等），请补充可机器判断的标准"
+            )
+
+    result.steps = len(table.rows)
+    if result.steps < 3:
+        report.error(f"### 流程 仅 {result.steps} 步，至少 3 步")
+    elif result.steps < 4:
+        report.warn(f"### 流程 仅 {result.steps} 步，建议 4 步以上")
+    return result
+
+
+def check_resources(
+    skill_dir: Path, text: str, what_text: str, report: Report
+) -> None:
+    refs = set()
+    for match in RESOURCE_RE.finditer(text):
+        refs.add(match.group(0).rstrip("."))
+
+    for ref in sorted(refs):
+        if not (skill_dir / ref).exists():
+            report.error(f"资源引用不存在：{ref}")
+        elif what_text and ref not in what_text:
+            report.warn(
+                f"资源未在“是什么”的“工具/资源”中列出：{ref}"
+            )
+
+    for sub in ("assets", "references", "scripts"):
+        directory = skill_dir / sub
+        if not directory.is_dir():
+            continue
+        for file in sorted(directory.rglob("*")):
+            if not file.is_file():
+                continue
+            if "__pycache__" in file.parts or file.suffix in (".pyc", ".pyo"):
+                continue
+            rel = file.relative_to(skill_dir).as_posix()
+            if rel not in refs:
+                report.warn(f"资源文件未被正文引用：{rel}")
+
+
+def normalize_fragment(text: str) -> str:
+    text = re.sub(r"^\s*(?:[-*+]|\d+[.、])\s+", "", text.strip())
+    return re.sub(r"[`*_#\s]", "", text)
+
+
+def line_fragments(line: str) -> List[str]:
+    """把一行拆成可比较的片段；表格行按单元格拆，跳过表头分隔行。"""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return []
+    if stripped.startswith("|"):
+        if is_separator(stripped):
+            return []
+        fragments = []
+        for cell_text in split_row(stripped):
+            norm = normalize_fragment(cell_text)
+            if len(norm) >= 12:
+                fragments.append(norm)
+        return fragments
+    norm = normalize_fragment(stripped)
+    return [norm] if len(norm) >= 8 else []
+
+
+def check_duplicate_lines(
+    section_contents: Dict[str, List[str]], report: Report
+) -> None:
+    normalized: Dict[str, set] = {}
+    for label, lines in section_contents.items():
+        for line in lines:
+            for norm in line_fragments(line):
+                normalized.setdefault(norm, set()).add(label)
+    for norm, labels in normalized.items():
+        if len(labels) > 1:
+            report.warn(
+                "章节重复表述（"
+                + "、".join(sorted(labels))
+                + "）："
+                + norm[:40]
+            )
+
+
+def check_what_section(lines: List[str], report: Report) -> None:
+    text = "\n".join(lines)
+    if not any(marker in text for marker in ("要素", "连接关系", "角色")):
+        report.note("## 是什么 建议以要素与连接关系为主（见参考文档“五段分工”）")
+
+
+def check_why_section(lines: List[str], report: Report) -> None:
+    text = "\n".join(lines)
+    if not text.strip():
+        return
+    for label, markers in (
+        ("受益者（帮谁）", BENEFICIARY_MARKERS),
+        ("场景（时间/空间）", SCENARIO_MARKERS),
+        ("问题或代价", PROBLEM_MARKERS),
+        ("价值维度", VALUE_MARKERS),
+    ):
+        if not any(marker in text for marker in markers):
+            report.warn(f"## 为什么 未说明{label}")
+
+
+def check_flow_stop(lines: List[str], report: Report) -> None:
+    text = "\n".join(lines)
+    if not any(marker in text for marker in STOP_MARKERS):
+        report.warn("### 流程 未写明停止条件（停止/升级/终止）")
+
+
+def check_constraints_soft(lines: List[str], report: Report) -> None:
+    text = "\n".join(lines)
+    soft = [word for word in SOFT_CONSTRAINT_WORDS if word in text]
+    if soft:
+        report.warn(
+            "### 约束 含软性措辞 "
+            + "、".join(soft)
+            + "；硬约束留在约束，建议移到规则"
+        )
+
+
+def validate(skill_dir: Path, strict: bool) -> int:
+    report = Report()
+
+    try:
+        skill_dir = Path(skill_dir).resolve()
+    except OSError:
+        skill_dir = Path(skill_dir)
+
+    if not skill_dir.is_dir():
+        print(f"[ERROR] 技能目录不存在：{skill_dir}")
+        return 2
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.is_file():
+        print(f"[ERROR] 缺少 SKILL.md：{skill_md}")
+        return 2
+    try:
+        text = skill_md.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        print(f"[ERROR] 无法读取文件：{skill_md}：{exc}")
+        return 2
+
+    lines = text.splitlines()
+    headings = parse_headings(lines)
+    frontmatter, _ = parse_frontmatter(lines)
+    line_count = len(lines)
+    estimated_tokens = estimate_tokens(text)
+
+    print("=" * 60)
+    print(f"技能校验: {skill_dir}")
+    print("-" * 60)
+
+    name = frontmatter.get("name", "")
+    description = frontmatter.get("description", "")
+    if not name:
+        report.error("frontmatter 缺少 name")
+    elif not KEBAB_RE.fullmatch(name):
+        report.error(f"name 不是小写 kebab-case：{name}")
+    elif skill_dir.name != name:
+        report.error(f"目录名“{skill_dir.name}”与 name“{name}”不一致")
+
+    if not description:
+        report.warn(
+            "未提供 description：按用户调用技能处理，"
+            "请确认正文写明 /技能名 调用方式与原因"
+        )
+    else:
+        if len(description) < 20:
+            report.warn(
+                f"description 仅 {len(description)} 字，可能缺少触发场景或边界"
+            )
+        if not any(marker in description for marker in TRIGGER_MARKERS):
+            report.warn("description 未出现“适用于/用于/触发”等触发说明")
+        elif not any(marker in description for marker in WHEN_MARKERS):
+            report.note(
+                "description 可进一步用“当用户提到……”写具体触发短语"
+            )
+        if not any(marker in description for marker in EXCLUSION_MARKERS):
+            report.warn("description 未写明“不用于/不适用”等排除范围")
+        quoted = QUOTED_RE.findall(description)
+        if len(quoted) < 2:
+            report.warn(
+                "description 具体触发短语不足 2 个；"
+                "建议用引号列出“当用户说……”的短语"
+            )
+        if len(description) > 1024:
+            report.warn(
+                f"description 长度 {len(description)} 超过 1024 字符，"
+                "可能被运行时截断"
+            )
+
+    markers = [marker for marker in PLACEHOLDER_MARKERS if marker in text]
+    if markers:
+        report.error("存在未替换的模板占位：" + "、".join(markers))
+
+    h1s = [heading for heading in headings if heading.level == 1]
+    if not h1s:
+        report.error("缺少文档标题：# 技能名")
+    elif len(h1s) > 1:
+        report.error(
+            "一级标题只能有一个（文档标题）："
+            + "、".join(heading.title for heading in h1s)
+        )
+
+    title_heading = h1s[0] if h1s else None
+    if title_heading is not None and name and title_heading.title != name:
+        report.error(
+            f"文档标题“{title_heading.title}”与 name“{name}”不一致"
+        )
+    h2s = [
+        heading
+        for heading in headings
+        if heading.level == 2
+        and (title_heading is None or heading.index > title_heading.index)
+    ]
+    h2_titles = [heading.title for heading in h2s]
+
+    for required in REQUIRED_H2:
+        if required not in h2_titles:
+            report.error(f"缺少二级标题：## {required}")
+
+    positions = [
+        h2_titles.index(required)
+        for required in REQUIRED_H2
+        if required in h2_titles
+    ]
+    if len(positions) == len(REQUIRED_H2) and positions != sorted(positions):
+        report.error(f"二级标题顺序错误，应为：{' → '.join(REQUIRED_H2)}")
+
+    extras = [title for title in h2_titles if title not in REQUIRED_H2]
+    if extras:
+        report.warn("存在固定结构之外的二级标题：" + "、".join(extras))
+
+    how = next((heading for heading in h2s if heading.title == "怎么做"), None)
+    if how is not None:
+        how_end = len(lines)
+        for other in headings:
+            if other.index > how.index and other.level <= 2:
+                how_end = other.index
+                break
+        h3s = [
+            heading
+            for heading in headings
+            if heading.level == 3 and how.index < heading.index < how_end
+        ]
+        h3_titles = [heading.title for heading in h3s]
+
+        for required in REQUIRED_H3:
+            if required not in h3_titles:
+                report.error(f"## 怎么做 下缺少三级标题：### {required}")
+
+        h3_positions = [
+            h3_titles.index(required)
+            for required in REQUIRED_H3
+            if required in h3_titles
+        ]
+        if (
+            len(h3_positions) == len(REQUIRED_H3)
+            and h3_positions != sorted(h3_positions)
+        ):
+            report.error(
+                f"三级标题顺序错误，应为：{' → '.join(REQUIRED_H3)}"
+            )
+
+        h3_extras = [title for title in h3_titles if title not in REQUIRED_H3]
+        if h3_extras:
+            report.warn(
+                "## 怎么做 下存在固定结构之外的三级标题："
+                + "、".join(h3_extras)
+            )
+    else:
+        h3s = []
+        h3_titles = []
+
+    def find_h2(title: str) -> Optional[Heading]:
+        return next((heading for heading in h2s if heading.title == title), None)
+
+    section_contents: Dict[str, List[str]] = {}
+    what_text = ""
+    guides_ok = False
+    what = find_h2("是什么")
+    if what is None:
+        pass
+    else:
+        content = section_lines(lines, headings, what, 2)
+        section_contents["是什么"] = content
+        if not meaningful_lines(content):
+            report.error("## 是什么 为空")
+        joined = "\n".join(content)
+        what_text = joined
+        for keyword in ("输入", "输出"):
+            if keyword not in joined:
+                report.warn(f"## 是什么 未说明“{keyword}”")
+        check_what_section(content, report)
+        guides_ok = "输入" in joined and "输出" in joined
+
+    why = find_h2("为什么")
+    if why is not None:
+        content = section_lines(lines, headings, why, 2)
+        section_contents["为什么"] = content
+        bullets = count_bullets(content)
+        if bullets < 3:
+            report.error(f"## 为什么 仅 {bullets} 条要点，至少 3 条")
+        check_why_section(content, report)
+
+    flow = next(
+        (heading for heading in h3s if heading.title == "流程"), None
+    )
+    flow_result = FlowResult()
+    steering_ok = False
+    if flow is not None:
+        content = section_lines(lines, headings, flow, 3)
+        section_contents["流程"] = content
+        if not meaningful_lines(content):
+            report.error("### 流程 为空")
+        steering_ok = any(
+            marker in "\n".join(content) for marker in CORRECTION_MARKERS
+        )
+        if not steering_ok:
+            report.warn("### 流程 未写明验收失败后的修正/重验闭环")
+        check_flow_stop(content, report)
+        flow_result = check_flow(content, flow.line_no + 1, report)
+
+    constraints = next(
+        (heading for heading in h3s if heading.title == "约束"), None
+    )
+    if constraints is not None:
+        content = section_lines(lines, headings, constraints, 3)
+        section_contents["约束"] = content
+        bullets = count_bullets(content)
+        if bullets < 3:
+            report.error(f"### 约束 仅 {bullets} 条，至少 3 条")
+        check_constraints_soft(content, report)
+
+    rules = next(
+        (heading for heading in h3s if heading.title == "规则"), None
+    )
+    if rules is not None:
+        content = section_lines(lines, headings, rules, 3)
+        section_contents["规则"] = content
+        bullets = count_bullets(content)
+        numbered = count_numbered(content)
+        total = bullets + numbered
+        if total < 3:
+            report.error(f"### 规则 仅 {total} 条，至少 3 条")
+        elif bullets < 5 and not numbered:
+            report.warn(f"### 规则 仅 {bullets} 条，建议 5 条以上")
+        if numbered:
+            report.warn(
+                f"### 规则 含 {numbered} 条编号项；"
+                "按约定改为横杠列表（流程步骤保留编号）"
+            )
+
+    check_duplicate_lines(section_contents, report)
+
+    check_resources(skill_dir, text, what_text, report)
+
+    if line_count > MAX_LINES:
+        report.warn(
+            f"正文 {line_count} 行，超过 {MAX_LINES} 行拐点；"
+            "先查四环节缺失与膨胀，再考虑拆分"
+        )
+    if estimated_tokens > MAX_TOKENS:
+        report.warn(
+            f"正文约 {estimated_tokens} token，超过 {MAX_TOKENS} token 拐点；"
+            "先查四环节，再按独立触发器拆分"
+        )
+
+    phases = {
+        "Guides": guides_ok,
+        "Action": flow_result.steps > 0,
+        "Sensors": flow_result.table_found,
+        "Steering": steering_ok,
+    }
+    phase_score = sum(1 for value in phases.values() if value)
+    missing_phases = [
+        name for name, value in phases.items() if not value
+    ]
+
+    for message in report.errors:
+        print(f"[ERROR] {message}")
+    for message in report.warnings:
+        print(f"[WARN]  {message}")
+    for message in report.notes:
+        print(f"[NOTE]  {message}")
+
+    print("-" * 60)
+    h2_found = sum(1 for required in REQUIRED_H2 if required in h2_titles)
+    h3_found = sum(1 for required in REQUIRED_H3 if required in h3_titles)
+    print(
+        f"固定结构: H1={len(h1s)} / H2={h2_found}/{len(REQUIRED_H2)} / "
+        f"H3={h3_found}/{len(REQUIRED_H3)}    流程步骤: {flow_result.steps} 步"
+    )
+    phase_line = (
+        f"正文: {line_count} 行 / 约 {estimated_tokens} token    "
+        f"四环节: {phase_score}/{len(phases)}"
+    )
+    if missing_phases:
+        phase_line += "（缺 " + "、".join(missing_phases) + "）"
+    print(phase_line)
+    print(f"错误: {len(report.errors)}    警告: {len(report.warnings)}")
+
+    if report.errors:
+        print("结论: 不通过，请修正 ERROR 后重试")
+        return 1
+    if strict and report.warnings:
+        print("结论: --strict 模式下存在警告，视为不通过")
+        return 1
+    print(
+        "结论: 通过"
+        if not report.warnings
+        else "结论: 通过（请逐条判断 WARN）"
+    )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="校验团队技能的结构、触发、四环节与体积。"
+    )
+    parser.add_argument(
+        "paths", nargs="+", help="技能目录路径（包含 SKILL.md）"
+    )
+    parser.add_argument(
+        "--strict", action="store_true", help="存在警告时也返回非零退出码"
+    )
+    args = parser.parse_args()
+
+    exit_code = 0
+    for raw_path in args.paths:
+        code = validate(Path(raw_path), args.strict)
+        exit_code = max(exit_code, code)
+        if len(args.paths) > 1:
+            print()
+    return exit_code
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    raise SystemExit(main())
