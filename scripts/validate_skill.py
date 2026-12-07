@@ -9,6 +9,8 @@
 
 除了结构检查，还会检查：
 - 文档标题是否与 name 一致；
+- frontmatter 必填字段是否齐全（version/display_name/display_name_en/
+  description_zh/description_en/author），version 是否为语义化版本；
 - description 是否写了触发短语与排除边界，是否含至少 3 个引号触发短语，
   以及是否超过 1024 字符；排除场景数量由人工按验收条件判断；
 - 流程表头是否四列齐全并标注 Guides/Action/Sensors/Steering，缺标注报错；
@@ -43,7 +45,16 @@ from typing import Dict, List, Optional, Tuple
 
 REQUIRED_H2 = ("是什么", "为什么", "怎么做")
 REQUIRED_H3 = ("流程", "约束", "规则")
+REQUIRED_FRONTMATTER = (
+    ("version", "版本号"),
+    ("display_name", "中文展示名"),
+    ("display_name_en", "英文展示名"),
+    ("description_zh", "中文描述"),
+    ("description_en", "英文描述"),
+    ("author", "作者/合作方"),
+)
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 QUOTED_RE = re.compile(r"[“\"]([^”\"]{2,})[”\"]")
 VAGUE_WORDS = (
     "做好",
@@ -728,6 +739,15 @@ def validate(skill_dir: Path, strict: bool) -> int:
         report.error(f"name 不是小写 kebab-case：{name}")
     elif skill_dir.name != name:
         report.error(f"目录名“{skill_dir.name}”与 name“{name}”不一致")
+
+    for key, label in REQUIRED_FRONTMATTER:
+        if not frontmatter.get(key, "").strip():
+            report.error(
+                f"frontmatter 缺少 {label}（{key}），平台解析会失败"
+            )
+    version = frontmatter.get("version", "").strip()
+    if version and not SEMVER_RE.fullmatch(version):
+        report.warn(f"version 不是语义化版本（如 1.0.0）：{version}")
 
     if not description:
         report.warn(
