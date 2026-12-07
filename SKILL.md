@@ -1,7 +1,7 @@
 ---
 name: create-skill
-display_name: 技能创建与评审
-display_name_en: "Skill Creator & Reviewer"
+display_name: 技能创建与结构评审
+display_name_en: "Skill Creator & Structural Reviewer"
 description: 当用户说“创建一个技能/写个 skill”“把这个流程固化成技能”“给技能补验收条件/转向条件”“修改/评审或优化 SKILL.md 结构”，或需要按团队固定格式新建、修改、评审技能时使用。产出遵守“是什么/为什么/怎么做（流程/约束/规则）”结构、每步带可观察验收条件、流程带转向条件并通过结构校验的技能目录，或一份带证据与改法的评审报告；不要用于执行技能本身要完成的业务任务，也不要用于管理全局 skills
 description_zh: 当用户说“创建一个技能/写个 skill”“把这个流程固化成技能”“给技能补验收条件/转向条件”“修改/评审或优化 SKILL.md 结构”，或需要按团队固定格式新建、修改、评审技能时使用。产出遵守“是什么/为什么/怎么做（流程/约束/规则）”结构、每步带可观察验收条件、流程带转向条件并通过结构校验的技能目录，或一份带证据与改法的评审报告；不要用于执行技能本身要完成的业务任务，也不要用于管理全局 skills
 description_en: Use when the user says “create a skill / write a skill”, “turn this workflow into a skill”, “add acceptance criteria or steering conditions to a skill”, or “modify / review / improve the structure of a SKILL.md”, or when a skill must be created, modified, or reviewed in the fixed team format. Produces a skill directory that follows the “What / Why / How (process / constraints / rules)” structure, gives every step observable acceptance criteria, includes steering conditions in the process, and passes structural validation, or a review report with evidence and fixes. Do not use it to perform the business task the skill itself is meant to accomplish, and do not use it to manage global skills
