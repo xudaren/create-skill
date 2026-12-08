@@ -8,27 +8,32 @@
 - 怎么做 下的 H3 子节依次为 流程、约束、规则。
 
 除了结构检查，还会检查：
-- 文档标题是否与 name 一致；
-- frontmatter 必填字段是否齐全（version/display_name/display_name_en/
-  description_zh/description_en/author），version 是否为语义化版本；
-- description 是否写了触发短语与排除边界，是否含至少 3 个引号触发短语，
-  以及是否超过 1024 字符；排除场景数量由人工按验收条件判断；
-- 流程表头是否四列齐全并标注 Guides/Action/Sensors/Steering，缺标注报错；
-- 流程是否每一步都有可观察的验收条件、可执行信号与转向条件；
-- 四环节是否齐全，按列映射：运转步骤=Guides、做什么=Action、
-  验收条件=Sensors、转向条件=Steering；表后另有全局转向规则；
+- 文档标题是否与 name 一致；必需 H2/H3 是否恰好各出现一次；
+- frontmatter 的 name/description 是否齐全；version 若存在是否为语义化版本；
+  平台专属字段只在 --check-own-frontmatter 时额外检查；
+- description 是否在排除边界之前写了触发短语与产出，是否含至少 3 个
+  引号触发短语、至少 2 个排除场景，以及是否超过 1024 字符；
+- 流程表头是否四列齐全、列名精确且互不相同，并标注
+  Guides/Action/Sensors/Steering；缺标注或合并列报错；
+- 流程是否每一步都有可观察的验收条件、可执行信号与明确去向；
+- 四环节是否齐全；全局转向规则的五类分支是否用 = 或 ：定义；
 - 五段是否各司其职：是什么是否包含输入/输出与调用方式，为什么写清
-  受益者/场景/问题/价值，流程有全局转向规则，约束只写硬约束，
-  跨章节（含表格单元格）是否有重复表述；
+  受益者/场景/问题/价值，约束只写硬约束，跨章节是否有明显重复；
 - 资源引用是否存在、是否在“是什么”的“工具/资源”中列出，
-  以及是否存在未引用文件；
-- 正文是否超过 500 行 / 约 5000 token 的拐点。
+  以及是否存在未引用文件；兼容 Windows 反斜杠/绝对路径；
+- 正文是否超过 500 行 / 约 5000 token 的拐点；另对含 frontmatter 的
+  总 token 发 WARN；
+- --check-scripts 时对 scripts/**/*.py 做 ast.parse 语法检查，不执行脚本。
 
 注意：本脚本是结构烟雾测试，不替代对语义质量的人工判断。
 
 用法:
     python validate_skill.py <技能目录> [更多技能目录...]
     python validate_skill.py <技能目录> --strict
+    python validate_skill.py <技能目录> --check-scripts
+    python validate_skill.py . --check-own-frontmatter
+    python validate_skill.py <技能目录> --allow-no-description
+    python validate_skill.py --self-test
 
 退出码:
     0 通过（可能有警告）
@@ -37,21 +42,36 @@
 """
 
 import argparse
+import ast
+import contextlib
+import io
 import re
 import sys
+import tempfile
+import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 REQUIRED_H2 = ("是什么", "为什么", "怎么做")
 REQUIRED_H3 = ("流程", "约束", "规则")
-REQUIRED_FRONTMATTER = (
+REQUIRED_PLATFORM_FRONTMATTER = (
     ("version", "版本号"),
     ("display_name", "中文展示名"),
     ("display_name_en", "英文展示名"),
     ("description_zh", "中文描述"),
     ("description_en", "英文描述"),
     ("author", "作者/合作方"),
+)
+OUTPUT_MARKERS = ("产出", "输出", "交付", "Produces", "Output", "Deliverable")
+VAGUE_STEERING_DESTINATIONS = (
+    "停",
+    "继续",
+    "看情况",
+    "视情况",
+    "再说",
+    "略",
+    "无",
 )
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -217,8 +237,31 @@ class FlowResult:
     global_steering_ok: bool = False
 
 
+def strip_yaml_comment(value: str) -> str:
+    """剥离引号外的行内注释；# 前必须是空白，避免截断 foo#bar。"""
+    quote: Optional[str] = None
+    for index, char in enumerate(value):
+        if quote:
+            if char == quote:
+                quote = None
+            continue
+        if char in "\"'":
+            quote = char
+            continue
+        if char == "#" and (index == 0 or value[index - 1].isspace()):
+            return value[:index].rstrip()
+    return value
+
+
+def is_block_scalar(value: str) -> bool:
+    return bool(re.fullmatch(r"[|>][+-]?\d*", value.strip()))
+
+
 def parse_frontmatter(lines: List[str]) -> Tuple[Dict[str, str], int]:
-    """解析 YAML frontmatter，返回（字段，frontmatter 结束后的行号）。"""
+    """解析 YAML frontmatter，返回（字段，正文起始行号）。
+
+    只覆盖本规范用到的 YAML 子集：键值、引号、行内注释和块标量。
+    """
     if not lines or lines[0].strip() != "---":
         return {}, 0
     end = None
@@ -231,16 +274,34 @@ def parse_frontmatter(lines: List[str]) -> Tuple[Dict[str, str], int]:
 
     data: Dict[str, str] = {}
     current: Optional[str] = None
-    for line in lines[1:end]:
+    index = 1
+    while index < end:
+        line = lines[index]
         if not line.strip():
+            index += 1
             continue
         if line[:1].isspace() and current:
             data[current] = (data[current] + " " + line.strip()).strip()
+            index += 1
             continue
         if ":" in line:
             key, value = line.split(":", 1)
-            current = key.strip()
-            data[current] = value.strip().strip("\"'")
+            key = key.strip()
+            value = strip_yaml_comment(value.strip()).strip()
+            current = key
+            if is_block_scalar(value):
+                block: List[str] = []
+                index += 1
+                while index < end and (
+                    not lines[index].strip() or lines[index][:1].isspace()
+                ):
+                    block.append(lines[index])
+                    index += 1
+                data[key] = textwrap.dedent("\n".join(block)).strip("\n")
+                current = None
+                continue
+            data[key] = value.strip("\"'")
+        index += 1
     return data, end + 1
 
 
@@ -292,12 +353,29 @@ def meaningful_lines(lines: List[str]) -> List[str]:
     return result
 
 
+def iter_unfenced(lines: List[str]):
+    """逐行产出 fenced code block 之外的内容。"""
+    in_fence = False
+    for line in lines:
+        if re.match(r"^\s*(```|~~~)", line):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            yield line
+
+
 def count_bullets(lines: List[str]) -> int:
-    return sum(1 for line in lines if re.match(r"^\s*[-*+]\s+\S", line))
+    return sum(
+        1 for line in iter_unfenced(lines)
+        if re.match(r"^\s*[-*+]\s+\S", line)
+    )
 
 
 def count_numbered(lines: List[str]) -> int:
-    return sum(1 for line in lines if re.match(r"^\s*\d+[.、]\s+\S", line))
+    return sum(
+        1 for line in iter_unfenced(lines)
+        if re.match(r"^\s*\d+[.、]\s+\S", line)
+    )
 
 
 def estimate_tokens(text: str) -> int:
@@ -308,12 +386,42 @@ def estimate_tokens(text: str) -> int:
 
 
 def split_row(line: str) -> List[str]:
+    """按 GFM 规则切分表格行：竖线前奇数个反斜杠表示转义。"""
     stripped = line.strip()
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|"):
-        stripped = stripped[:-1]
-    return [cell.strip() for cell in stripped.split("|")]
+    if not stripped:
+        return []
+    cells: List[str] = []
+    buf: List[str] = []
+    index = 0
+    length = len(stripped)
+    if stripped[0] == "|":
+        index = 1
+    while index < length:
+        char = stripped[index]
+        if char == "\\":
+            count = 0
+            while index < length and stripped[index] == "\\":
+                count += 1
+                index += 1
+            buf.append("\\" * count)
+            if index < length and stripped[index] == "|":
+                if count % 2 == 1:
+                    buf.append("|")
+                else:
+                    cells.append("".join(buf).strip())
+                    buf = []
+                index += 1
+            continue
+        if char == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    if buf:
+        cells.append("".join(buf).strip())
+    return cells
 
 
 def is_separator(line: str) -> bool:
@@ -331,7 +439,15 @@ def is_separator(line: str) -> bool:
 def parse_tables(lines: List[str], base_line_no: int) -> List[Table]:
     tables: List[Table] = []
     index = 0
+    in_fence = False
     while index < len(lines):
+        if re.match(r"^\s*(```|~~~)", lines[index]):
+            in_fence = not in_fence
+            index += 1
+            continue
+        if in_fence:
+            index += 1
+            continue
         if (
             lines[index].strip().startswith("|")
             and index + 1 < len(lines)
@@ -358,8 +474,10 @@ def parse_tables(lines: List[str], base_line_no: int) -> List[Table]:
 
 
 def column_index(header: List[str], keyword: str) -> Optional[int]:
+    """按括号前的精确列名匹配，避免“不做什么”命中“做什么”。"""
     for index, name in enumerate(header):
-        if keyword in name:
+        base = re.split(r"[（(]", name.strip(), 1)[0].strip()
+        if base == keyword:
             return index
     return None
 
@@ -457,6 +575,17 @@ def check_global_steering_rules(
             + "（应包含正常终止、异常终止、重试、修正、升级）"
         )
         return False
+
+    undefined = [
+        branch
+        for branch in STEERING_BRANCHES
+        if not re.search(rf"{re.escape(branch)}\s*[=:：]", block_text)
+    ]
+    if undefined:
+        report.warn(
+            "### 流程 全局转向规则分支未定义（缺“=”或“：”）："
+            + "、".join(undefined)
+        )
     return True
 
 
@@ -469,11 +598,26 @@ def check_flow(
             "### 流程 表头已标注四环节，请删除“四环节映射”行"
         )
     tables = parse_tables(lines, first_line_no)
-    table: Optional[Table] = None
-    for candidate in tables:
-        if any("验收条件" in name for name in candidate.header):
-            table = candidate
-            break
+
+    def is_flow_table(candidate: Table) -> bool:
+        return all(
+            column_index(candidate.header, name) is not None
+            for name in ("运转步骤", "做什么", "验收条件", "转向条件")
+        )
+
+    table: Optional[Table] = next(
+        (candidate for candidate in tables if is_flow_table(candidate)),
+        None,
+    )
+    if table is None:
+        table = next(
+            (
+                candidate
+                for candidate in tables
+                if column_index(candidate.header, "验收条件") is not None
+            ),
+            None,
+        )
 
     if table is None:
         legacy_header = any(
@@ -487,6 +631,14 @@ def check_flow(
         else:
             report.error("### 流程 未找到包含“验收条件”列的表")
         return result
+
+    duplicate_headers = [
+        name for name in set(table.header) if table.header.count(name) > 1
+    ]
+    if duplicate_headers:
+        report.error(
+            "### 流程 表头列名重复：" + "、".join(sorted(duplicate_headers))
+        )
 
     step_index = column_index(table.header, "运转步骤")
     action_index = column_index(table.header, "做什么")
@@ -514,6 +666,25 @@ def check_flow(
                 f"（应写成“{label}（{link}）”），缺标注不通过"
             )
             label_ok[link] = False
+
+    seen: Dict[int, str] = {}
+    for label, link, index in (
+        ("运转步骤", "Guides", step_index),
+        ("做什么", "Action", action_index),
+        ("验收条件", "Sensors", criteria_index),
+        ("转向条件", "Steering", steering_index),
+    ):
+        if index is None:
+            continue
+        if index in seen:
+            report.error(
+                f"### 流程 列“{seen[index]}”与“{label}”指向同一列"
+                "（四列必须互不相同，不能用合并列）"
+            )
+            label_ok[seen[index]] = False
+            label_ok[link] = False
+        else:
+            seen[index] = link
 
     result.global_steering_ok = check_global_steering_rules(
         lines, table, first_line_no, report
@@ -556,6 +727,22 @@ def check_flow(
                 f"流程表第 {line_no} 行“转向条件”是占位值：{steering}"
             )
             steering_cells_ok = False
+        else:
+            destinations = re.split(r"→|->", steering)
+            if len(destinations) < 2:
+                report.warn(
+                    f"流程表第 {line_no} 行“转向条件”缺少明确去向：{steering}"
+                )
+            else:
+                destination = destinations[-1].strip("。；; ")
+                if not re.fullmatch(r"\d+", destination) and (
+                    len(destination) < 2
+                    or destination in VAGUE_STEERING_DESTINATIONS
+                ):
+                    report.warn(
+                        f"流程表第 {line_no} 行“转向条件”未给出明确去向："
+                        f"{steering}"
+                    )
         if not criteria:
             report.error(f"流程表第 {line_no} 行“验收条件”为空")
             sensors_ok = False
@@ -595,17 +782,28 @@ def check_flow(
 
 
 def check_resources(
-    skill_dir: Path, text: str, what_text: str, report: Report
+    skill_dir: Path, text: str, what_lines: List[str], report: Report
 ) -> None:
+    normalized_text = text.replace("\\", "/")
     refs = set()
-    for match in RESOURCE_RE.finditer(text):
+    for match in RESOURCE_RE.finditer(normalized_text):
         refs.add(match.group(0).rstrip("."))
+
+    tool_text = ""
+    for table in parse_tables(what_lines, 0):
+        for cells, _ in table.rows:
+            if cells and "工具/资源" in cells[0]:
+                tool_text = " | ".join(cells)
+                break
+        if tool_text:
+            break
+    tool_text = tool_text.replace("\\", "/")
 
     for ref in sorted(refs):
         if not (skill_dir / ref).exists():
             report.error(f"资源引用不存在：{ref}")
-        elif what_text and ref not in what_text:
-            report.error(
+        elif ref not in tool_text:
+            report.warn(
                 f"资源未在“是什么”的“工具/资源”中列出：{ref}"
             )
 
@@ -621,6 +819,31 @@ def check_resources(
             rel = file.relative_to(skill_dir).as_posix()
             if rel not in refs:
                 report.error(f"资源文件未被正文引用：{rel}")
+
+
+def check_scripts(skill_dir: Path, report: Report) -> None:
+    """只做 Python 语法检查，不执行目标脚本、不写 .pyc。"""
+    scripts_dir = skill_dir / "scripts"
+    if not scripts_dir.is_dir():
+        return
+    for path in sorted(scripts_dir.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(skill_dir).as_posix()
+        try:
+            source = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            report.warn(f"脚本不是 UTF-8，跳过语法检查：{rel}")
+            continue
+        except OSError as exc:
+            report.warn(f"无法读取脚本，跳过语法检查：{rel}：{exc}")
+            continue
+        try:
+            ast.parse(source, filename=str(path))
+        except (SyntaxError, ValueError) as exc:
+            line = getattr(exc, "lineno", "?")
+            message = getattr(exc, "msg", str(exc))
+            report.error(f"脚本语法错误：{rel}:{line}: {message}")
 
 
 def normalize_fragment(text: str) -> str:
@@ -651,7 +874,7 @@ def check_duplicate_lines(
 ) -> None:
     normalized: Dict[str, set] = {}
     for label, lines in section_contents.items():
-        for line in lines:
+        for line in iter_unfenced(lines):
             for norm in line_fragments(line):
                 normalized.setdefault(norm, set()).add(label)
     for norm, labels in normalized.items():
@@ -669,8 +892,8 @@ def check_what_section(lines: List[str], report: Report) -> None:
     if not any(marker in text for marker in ("要素", "连接关系", "角色")):
         report.note("## 是什么 建议以要素与连接关系为主（见参考文档“五段分工”）")
     if "调用方式" not in text:
-        report.note(
-            "## 是什么 建议增加“调用方式”要素"
+        report.warn(
+            "## 是什么 缺少“调用方式”要素"
             "（模型自动触发 / 用户显式调用）"
         )
 
@@ -700,7 +923,85 @@ def check_constraints_soft(lines: List[str], report: Report) -> None:
         )
 
 
-def validate(skill_dir: Path, strict: bool) -> int:
+def check_description(
+    description: str, report: Report, allow_no_description: bool
+) -> None:
+    if not description:
+        if allow_no_description:
+            report.note(
+                "未提供 description：已按 --allow-no-description 放行；"
+                "请确认正文写明 /技能名 调用方式与原因"
+            )
+        else:
+            report.error(
+                "frontmatter 缺少 description；除目标运行时明确支持"
+                "无 description 的用户调用外，description 必填"
+            )
+        return
+
+    if len(description) < 20:
+        report.warn(
+            f"description 仅 {len(description)} 字，可能缺少触发场景或边界"
+        )
+    exclusion_positions = [
+        description.find(marker)
+        for marker in EXCLUSION_MARKERS
+        if marker in description
+    ]
+    boundary = (
+        min(exclusion_positions)
+        if exclusion_positions
+        else len(description)
+    )
+    trigger_part = description[:boundary]
+    exclusion_part = description[boundary:]
+    if not any(marker in trigger_part for marker in TRIGGER_MARKERS):
+        report.warn(
+            "description 触发部分未出现“当用户/适用于/用于/触发”等"
+            "触发说明（排除句里的“用于”不算）"
+        )
+    elif not any(marker in trigger_part for marker in WHEN_MARKERS):
+        report.note(
+            "description 可进一步用“当用户提到……”写具体触发短语"
+        )
+    if not any(marker in exclusion_part for marker in EXCLUSION_MARKERS):
+        report.warn("description 未写明“不要用于/不适用”等排除范围")
+    else:
+        segments = [
+            segment
+            for segment in re.split(r"[、，,；;]", exclusion_part)
+            if len(segment.strip("。 ")) >= 2
+        ]
+        if len(segments) < 2:
+            report.warn(
+                "description 排除场景不足 2 个；"
+                "请用“、/，/；”列出至少 2 个不应触发场景"
+            )
+    if not any(marker in trigger_part for marker in OUTPUT_MARKERS):
+        report.warn(
+            "description 未写产出（产出/输出/交付）；"
+            "请在触发短语之后、排除边界之前写清产出"
+        )
+    quoted = QUOTED_RE.findall(trigger_part)
+    if len(quoted) < 3:
+        report.warn(
+            "description 具体触发短语不足 3 个；"
+            "建议用引号列出“当用户说……”的短语（排除句里的引号不算）"
+        )
+    if len(description) > 1024:
+        report.warn(
+            f"description 长度 {len(description)} 超过 1024 字符，"
+            "可能被运行时截断"
+        )
+
+
+def validate(
+    skill_dir: Path,
+    strict: bool,
+    allow_no_description: bool = False,
+    check_own_frontmatter: bool = False,
+    check_scripts_requested: bool = False,
+) -> int:
     report = Report()
 
     try:
@@ -723,9 +1024,14 @@ def validate(skill_dir: Path, strict: bool) -> int:
 
     lines = text.splitlines()
     headings = parse_headings(lines)
-    frontmatter, _ = parse_frontmatter(lines)
-    line_count = len(lines)
-    estimated_tokens = estimate_tokens(text)
+    frontmatter, body_start = parse_frontmatter(lines)
+    body_lines = lines[body_start:]
+    body_text = "\n".join(body_lines)
+    front_text = "\n".join(lines[:body_start])
+    line_count = len(body_lines)
+    estimated_tokens = estimate_tokens(body_text)
+    total_tokens = estimate_tokens(text)
+    front_tokens = estimate_tokens(front_text)
 
     print("=" * 60)
     print(f"技能校验: {skill_dir}")
@@ -740,44 +1046,15 @@ def validate(skill_dir: Path, strict: bool) -> int:
     elif skill_dir.name != name:
         report.error(f"目录名“{skill_dir.name}”与 name“{name}”不一致")
 
-    for key, label in REQUIRED_FRONTMATTER:
-        if not frontmatter.get(key, "").strip():
-            report.error(
-                f"frontmatter 缺少 {label}（{key}），平台解析会失败"
-            )
+    if check_own_frontmatter:
+        for key, label in REQUIRED_PLATFORM_FRONTMATTER:
+            if not frontmatter.get(key, "").strip():
+                report.error(f"frontmatter 缺少平台字段 {label}（{key}）")
     version = frontmatter.get("version", "").strip()
     if version and not SEMVER_RE.fullmatch(version):
         report.warn(f"version 不是语义化版本（如 1.0.0）：{version}")
 
-    if not description:
-        report.warn(
-            "未提供 description：按用户调用技能处理，"
-            "请确认正文写明 /技能名 调用方式与原因"
-        )
-    else:
-        if len(description) < 20:
-            report.warn(
-                f"description 仅 {len(description)} 字，可能缺少触发场景或边界"
-            )
-        if not any(marker in description for marker in TRIGGER_MARKERS):
-            report.warn("description 未出现“适用于/用于/触发”等触发说明")
-        elif not any(marker in description for marker in WHEN_MARKERS):
-            report.note(
-                "description 可进一步用“当用户提到……”写具体触发短语"
-            )
-        if not any(marker in description for marker in EXCLUSION_MARKERS):
-            report.warn("description 未写明“不要用于/不适用”等排除范围")
-        quoted = QUOTED_RE.findall(description)
-        if len(quoted) < 3:
-            report.warn(
-                "description 具体触发短语不足 3 个；"
-                "建议用引号列出“当用户说……”的短语"
-            )
-        if len(description) > 1024:
-            report.warn(
-                f"description 长度 {len(description)} 超过 1024 字符，"
-                "可能被运行时截断"
-            )
+    check_description(description, report, allow_no_description)
 
     markers = [marker for marker in PLACEHOLDER_MARKERS if marker in text]
     if markers:
@@ -808,6 +1085,11 @@ def validate(skill_dir: Path, strict: bool) -> int:
     for required in REQUIRED_H2:
         if required not in h2_titles:
             report.error(f"缺少二级标题：## {required}")
+        occurrences = h2_titles.count(required)
+        if occurrences > 1:
+            report.error(
+                f"## {required} 出现 {occurrences} 次，必须恰好 1 次"
+            )
 
     positions = [
         h2_titles.index(required)
@@ -838,6 +1120,12 @@ def validate(skill_dir: Path, strict: bool) -> int:
         for required in REQUIRED_H3:
             if required not in h3_titles:
                 report.error(f"## 怎么做 下缺少三级标题：### {required}")
+            occurrences = h3_titles.count(required)
+            if occurrences > 1:
+                report.error(
+                    f"## 怎么做 下 ### {required} 出现 {occurrences} 次，"
+                    "必须恰好 1 次"
+                )
 
         h3_positions = [
             h3_titles.index(required)
@@ -866,17 +1154,17 @@ def validate(skill_dir: Path, strict: bool) -> int:
         return next((heading for heading in h2s if heading.title == title), None)
 
     section_contents: Dict[str, List[str]] = {}
-    what_text = ""
+    what_content: List[str] = []
     what = find_h2("是什么")
     if what is None:
         pass
     else:
         content = section_lines(lines, headings, what, 2)
+        what_content = content
         section_contents["是什么"] = content
         if not meaningful_lines(content):
             report.error("## 是什么 为空")
         joined = "\n".join(content)
-        what_text = joined
         for keyword in ("输入", "输出"):
             if keyword not in joined:
                 report.warn(f"## 是什么 未说明“{keyword}”")
@@ -938,7 +1226,9 @@ def validate(skill_dir: Path, strict: bool) -> int:
 
     check_duplicate_lines(section_contents, report)
 
-    check_resources(skill_dir, text, what_text, report)
+    check_resources(skill_dir, text, what_content, report)
+    if check_scripts_requested:
+        check_scripts(skill_dir, report)
 
     if line_count > MAX_LINES:
         report.warn(
@@ -949,6 +1239,11 @@ def validate(skill_dir: Path, strict: bool) -> int:
         report.warn(
             f"正文约 {estimated_tokens} token，超过 {MAX_TOKENS} token 拐点；"
             "先查四环节，再给出拆分结论并复验"
+        )
+    if total_tokens > MAX_TOKENS:
+        report.warn(
+            f"总计约 {total_tokens} token（含 frontmatter），"
+            f"超过 {MAX_TOKENS} token 拐点；请一并考虑 frontmatter 的上下文成本"
         )
 
     phases = {
@@ -979,8 +1274,12 @@ def validate(skill_dir: Path, strict: bool) -> int:
         f"固定结构: H1={len(h1s)} / H2={h2_found}/{len(REQUIRED_H2)} / "
         f"H3={h3_found}/{len(REQUIRED_H3)}    流程步骤: {flow_result.steps} 步"
     )
-    phase_line = (
+    print(
         f"正文: {line_count} 行 / 约 {estimated_tokens} token    "
+        f"frontmatter: {body_start} 行 / 约 {front_tokens} token"
+    )
+    phase_line = (
+        f"总计: {len(lines)} 行 / 约 {total_tokens} token    "
         f"四环节: {phase_score}/{len(phases)}"
     )
     if missing_phases:
@@ -1002,21 +1301,441 @@ def validate(skill_dir: Path, strict: bool) -> int:
     return 0
 
 
+SELF_TEST_SKILL = """---
+name: demo
+description: 当用户说“创建技能”“写个技能”“评审技能”时使用；产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B
+version: 1.0.0
+---
+
+# demo
+
+## 是什么
+
+| 要素 | 说明 |
+| --- | --- |
+| 输入 | 用户请求 |
+| 输出 | 技能目录与报告 |
+| 角色 | 作者与评审者 |
+| 调用方式 | 模型自动触发 |
+| 工具/资源 | 无 |
+| 状态 | 待处理 → 已交付 |
+
+**连接关系**：请求 → 技能定义 → 交付
+
+## 为什么
+
+帮团队把可复用做法固化成技能
+
+- **场景**：新建或修改技能时
+- **问题**：没有统一结构，过程不可复现
+- **价值**：可预测、可维护
+
+## 怎么做
+
+### 流程
+
+| 运转步骤（Guides） | 做什么（Action） | 验收条件（Sensors） | 转向条件（Steering） |
+| --- | --- | --- | --- |
+| 1. 准备 | 读取输入 | 目标文件存在且非空 | 通过→2；不通过→修正 |
+| 2. 执行 | 运行脚本 | 脚本退出码 0 且输出非空 | 通过→3；不通过→重试 |
+| 3. 校验 | 检查结果 | 错误 0，计数 ≥1 | 通过→4；不通过→修正 |
+| 4. 交付 | 输出报告 | 报告文件存在且非空 | 通过→正常终止；不通过→修正 |
+
+**全局转向规则**：正常终止=交付；异常终止=停止；重试=换法；修正=最小修正；升级=3 轮升级
+
+### 约束
+
+- 不写密钥
+- 不覆盖未确认内容
+- 不引入第三方依赖
+- 不跳过失败步骤
+
+### 规则
+
+- 规则一：保持单一职责
+- 规则二：命名使用 kebab-case
+- 规则三：流程每步有验收
+- 规则四：资源按需引用
+- 规则五：交付前运行校验
+"""
+
+
+def _self_test_run(
+    text_or_builder,
+    extra_files=None,
+    **validate_kwargs,
+):
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir) / "demo"
+        root.mkdir()
+        for relative, content in (extra_files or {}).items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        text = (
+            text_or_builder(root)
+            if callable(text_or_builder)
+            else text_or_builder
+        )
+        (root / "SKILL.md").write_text(text, encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = validate(root, False, **validate_kwargs)
+        return code, output.getvalue()
+
+
+def run_self_tests() -> int:
+    results = []
+
+    def check(
+        name,
+        text_or_builder,
+        expect_errors=None,
+        expect_warnings=None,
+        contains=None,
+        code=None,
+        extra_files=None,
+        **validate_kwargs,
+    ):
+        try:
+            actual_code, output = _self_test_run(
+                text_or_builder,
+                extra_files=extra_files,
+                **validate_kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001 - self-test reports crashes
+            results.append((name, False, f"exception: {exc!r}"))
+            return
+        actual_errors = output.count("[ERROR]")
+        actual_warnings = output.count("[WARN]")
+        ok = True
+        if code is not None and actual_code != code:
+            ok = False
+        if expect_errors is not None and actual_errors != expect_errors:
+            ok = False
+        if expect_warnings is not None and actual_warnings != expect_warnings:
+            ok = False
+        if contains is not None and contains not in output:
+            ok = False
+        results.append((name, ok, output if not ok else ""))
+
+    base = SELF_TEST_SKILL
+    check("valid-baseline", base, expect_errors=0, expect_warnings=0, code=0)
+    check(
+        "valid-inline-comment",
+        base.replace("version: 1.0.0", "version: 1.0.0  # 初始版本"),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-block-scalar",
+        base.replace(
+            "description: 当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            "description: |\n"
+            "  当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-fenced-content",
+        base.replace(
+            "| 运转步骤（Guides）",
+            "```markdown\n"
+            "| 运转步骤（Guides） | 做什么（Action） | "
+            "验收条件（Sensors） | 转向条件（Steering） |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 0. 示例 | 示例 | 示例 | 示例 |\n"
+            "```\n\n"
+            "| 运转步骤（Guides）",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-escaped-pipe",
+        base.replace(
+            "目标文件存在且非空", r"命令 \| grep 退出码 0"
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-interfering-table",
+        base.replace(
+            "| 运转步骤（Guides）",
+            "| 模式 | 验收条件 |\n| --- | --- |\n| 新建 | 结构完整 |\n\n"
+            "| 运转步骤（Guides）",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-windows-absolute-path",
+        lambda root: base.replace(
+            "| 工具/资源 | 无 |",
+            "| 工具/资源 | "
+            + str((root / "scripts" / "run.py")).replace("/", "\\")
+            + " |",
+        ),
+        extra_files={"scripts/run.py": "print('ok')\n"},
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-own-frontmatter",
+        base.replace(
+            "version: 1.0.0",
+            "version: 1.0.0\n"
+            "display_name: 演示\ndisplay_name_en: Demo\n"
+            "description_zh: 演示技能\ndescription_en: Demo skill\n"
+            "author: tester",
+        ),
+        check_own_frontmatter=True,
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+
+    check(
+        "defect-no-description",
+        base.replace(
+            "description: 当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B\n",
+            "",
+        ),
+        expect_errors=1,
+        contains="缺少 description",
+        code=1,
+    )
+    check(
+        "defect-trigger-boundary",
+        base.replace(
+            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            "产出X；不要用于“清洗数据”“去重数据”“格式转换”",
+        ),
+        expect_errors=0,
+        contains="触发部分",
+        code=0,
+    )
+    check(
+        "defect-no-output",
+        base.replace(
+            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "不要用于执行任务A，也不要用于执行任务B",
+        ),
+        expect_errors=0,
+        contains="未写产出",
+        code=0,
+    )
+    check(
+        "defect-single-exclusion",
+        base.replace(
+            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A",
+        ),
+        expect_errors=0,
+        contains="排除场景不足",
+        code=0,
+    )
+    check(
+        "defect-weak-steering",
+        base.replace(
+            "通过→2；不通过→修正", "失败就停"
+        ),
+        expect_errors=0,
+        contains="缺少明确去向",
+        code=0,
+    )
+    check(
+        "defect-vague-arrow",
+        base.replace("通过→2；不通过→修正", "失败→停"),
+        expect_errors=0,
+        contains="未给出明确去向",
+        code=0,
+    )
+    check(
+        "defect-negated-branches",
+        base.replace(
+            "正常终止=交付；异常终止=停止；重试=换法；"
+            "修正=最小修正；升级=3 轮升级",
+            "正常终止=交付；异常终止=停止；不重试；不修正；不升级",
+        ),
+        expect_errors=0,
+        contains="分支未定义",
+        code=0,
+    )
+    check(
+        "defect-duplicate-h2",
+        base.replace(
+            "## 为什么",
+            "## 是什么\n\n重复章节\n\n## 为什么",
+        ),
+        expect_errors=1,
+        contains="出现 2 次",
+        code=1,
+    )
+    check(
+        "defect-merged-columns",
+        base.replace(
+            "| 运转步骤（Guides） | 做什么（Action） | "
+            "验收条件（Sensors） | 转向条件（Steering） |",
+            "| 运转步骤（Guides） | 做什么（Action） | "
+            "验收条件（Sensors）/转向条件（Steering） |",
+        ).replace(
+            "| --- | --- | --- | --- |", "| --- | --- | --- |"
+        ).replace(
+            "| 1. 准备 | 读取输入 | 目标文件存在且非空 | 通过→2；不通过→修正 |",
+            "| 1. 准备 | 读取输入 | 目标文件存在且非空 |",
+        ).replace(
+            "| 2. 执行 | 运行脚本 | 脚本退出码 0 且输出非空 | 通过→3；不通过→重试 |",
+            "| 2. 执行 | 运行脚本 | 脚本退出码 0 且输出非空 |",
+        ).replace(
+            "| 3. 校验 | 检查结果 | 错误 0，计数 ≥1 | 通过→4；不通过→修正 |",
+            "| 3. 校验 | 检查结果 | 错误 0，计数 ≥1 |",
+        ).replace(
+            "| 4. 交付 | 输出报告 | 报告文件存在且非空 | 通过→正常终止；不通过→修正 |",
+            "| 4. 交付 | 输出报告 | 报告文件存在且非空 |",
+        ),
+        expect_errors=None,
+        contains="转向条件",
+        code=1,
+    )
+    check(
+        "defect-missing-call",
+        base.replace("| 调用方式 | 模型自动触发 |\n", ""),
+        expect_errors=0,
+        contains="缺少“调用方式”",
+        code=0,
+    )
+    check(
+        "defect-resource-output-only",
+        base.replace(
+            "| 输出 | 技能目录与报告 |",
+            "| 输出 | 见 scripts/run.py |",
+        ),
+        extra_files={"scripts/run.py": "print('ok')\n"},
+        expect_errors=0,
+        contains="工具/资源",
+        code=0,
+    )
+    check(
+        "defect-check-scripts",
+        base.replace(
+            "| 工具/资源 | 无 |",
+            "| 工具/资源 | `scripts/broken.py` |",
+        ),
+        extra_files={"scripts/broken.py": "def broken(:\n"},
+        check_scripts_requested=True,
+        expect_errors=1,
+        contains="脚本语法错误",
+        code=1,
+    )
+    check(
+        "valid-allow-no-description",
+        base.replace(
+            "description: 当用户说“创建技能”“写个技能”“评审技能”时使用；"
+            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B\n",
+            "",
+        ),
+        allow_no_description=True,
+        expect_errors=0,
+        contains="已按 --allow-no-description 放行",
+        code=0,
+    )
+    check(
+        "defect-own-frontmatter-missing",
+        base.replace(
+            "version: 1.0.0",
+            "version: 1.0.0\n"
+            "display_name: 演示\n"
+            "description_zh: 演示技能\ndescription_en: Demo skill\n"
+            "author: tester",
+        ),
+        check_own_frontmatter=True,
+        expect_errors=1,
+        contains="缺少平台字段",
+        code=1,
+    )
+    check(
+        "defect-total-tokens",
+        base.replace(
+            "version: 1.0.0",
+            "version: 1.0.0\ndescription_zh: " + "字" * 5000,
+        ),
+        expect_errors=0,
+        contains="总计约",
+        code=0,
+    )
+
+    passed = sum(1 for _, ok, _ in results if ok)
+    for name, ok, detail in results:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}")
+        if not ok and detail:
+            print(detail)
+    print(f"self-test: {passed}/{len(results)} passed")
+    return 0 if passed == len(results) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="校验团队技能的结构、触发、四环节与体积。"
     )
     parser.add_argument(
-        "paths", nargs="+", help="技能目录路径（包含 SKILL.md）"
+        "paths", nargs="*", help="技能目录路径（包含 SKILL.md）"
     )
     parser.add_argument(
         "--strict", action="store_true", help="存在警告时也返回非零退出码"
     )
+    parser.add_argument(
+        "--allow-no-description",
+        action="store_true",
+        help="允许目标技能没有 description（仅用于明确支持用户显式调用的运行时）",
+    )
+    parser.add_argument(
+        "--check-own-frontmatter",
+        action="store_true",
+        help="额外检查本技能自己的平台专属字段（只对本技能启用）",
+    )
+    parser.add_argument(
+        "--check-scripts",
+        action="store_true",
+        help="对 scripts/**/*.py 做只读语法检查（ast.parse，不执行脚本）",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="运行校验器内嵌回归夹具，不读取技能目录",
+    )
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_tests()
+    if not args.paths:
+        parser.error("缺少技能目录路径（或用 --self-test 运行内嵌夹具）")
 
     exit_code = 0
     for raw_path in args.paths:
-        code = validate(Path(raw_path), args.strict)
+        code = validate(
+            Path(raw_path),
+            args.strict,
+            allow_no_description=args.allow_no_description,
+            check_own_frontmatter=args.check_own_frontmatter,
+            check_scripts_requested=args.check_scripts,
+        )
         exit_code = max(exit_code, code)
         if len(args.paths) > 1:
             print()

@@ -12,4 +12,8 @@
 ```bash
 python scripts/validate_skill.py <技能目录> [更多技能目录...]
 python scripts/validate_skill.py <技能目录> --strict
+python scripts/validate_skill.py <技能目录> --check-scripts
+python scripts/validate_skill.py . --check-own-frontmatter
+python scripts/validate_skill.py <技能目录> --allow-no-description
+python scripts/validate_skill.py --self-test
 ```
