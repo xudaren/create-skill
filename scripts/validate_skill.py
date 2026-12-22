@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""校验团队技能是否符合“技能名 + 是什么/为什么/怎么做”固定结构、验收条件与转向条件要求。
+"""校验团队技能是否符合“技能名 + 是什么/为什么/怎么做”固定结构、P→D→C→A 流程、验收条件与转向条件要求。
 
 结构约定：
 - 一个 H1 文档标题（技能名）；
@@ -13,12 +13,18 @@
   平台专属字段只在 --check-own-frontmatter 时额外检查；
 - description 是否在排除边界之前写了触发短语与产出，是否含至少 3 个
   引号触发短语、至少 2 个排除场景，以及是否超过 1024 字符；
-- 流程表头是否四列齐全、列名精确且互不相同，并标注
-  Guides/Action/Sensors/Steering；缺标注或合并列报错；
-- 流程是否每一步都有可观察的验收条件、可执行信号与明确去向；
-- 四环节是否齐全；全局转向规则的五类分支是否用 = 或 ：定义；
+- 流程是否包含整体终态条件、P 计划 / D 执行 / C 检查 / A 改进四个阶段；
+- 关键任务表头是否为 关键任务、依赖、前馈（Guides）、行动（Action）、
+  验收条件（Sensors）、转向条件（Steering）六列，缺列或合并列报错；
+- 每个关键任务是否标注（自由度：低/中/高），依赖是否为“无”或有效任务编号、
+  无自依赖与循环依赖；低自由度四环节必填，中自由度前馈/验收/转向必填，
+  高自由度前馈必填、验收可留空并沿用整体终态条件；
+- 验收条件是否可观察、是否含可执行信号与明确去向；
+- 全局转向条件 R1–R6（正常终止/异常终止/修正/重试/重新规划/升级）
+  是否齐全并用 = 或 ：定义；
 - 五段是否各司其职：是什么是否包含输入/输出与调用方式，为什么写清
-  受益者/场景/问题/价值，约束只写硬约束，跨章节是否有明显重复；
+  受益者/场景/问题/价值，约束只写边界与硬约束并指向 R2，规则指向 R3/R6，
+  跨章节是否有明显重复；
 - 资源引用是否存在、是否在“是什么”的“工具/资源”中列出，
   以及是否存在未引用文件；兼容 Windows 反斜杠/绝对路径；
 - 正文是否超过 500 行 / 约 5000 token 的拐点；另对含 frontmatter 的
@@ -128,10 +134,44 @@ CORRECTION_MARKERS = (
     "停止",
     "升级",
 )
-STEERING_BRANCHES = ("正常终止", "异常终止", "重试", "修正", "升级")
+FLOW_COLUMNS = ("关键任务", "依赖", "前馈", "行动", "验收条件", "转向条件")
+LOOP_LABELS = (
+    ("前馈", "Guides"),
+    ("行动", "Action"),
+    ("验收条件", "Sensors"),
+    ("转向条件", "Steering"),
+)
+FREEDOM_RE = re.compile(r"自由度\s*[：:]\s*(低|中|高)")
+FREEDOM_REQUIRED = {
+    "低": ("前馈", "行动", "验收条件", "转向条件"),
+    "中": ("前馈", "验收条件", "转向条件"),
+    "高": ("前馈",),
+}
+TASK_NUM_RE = re.compile(r"^\s*(\d+)\s*[.、]")
+OVERALL_STATE_RE = re.compile(
+    r"^\s*(?:\*\*)?整体终态条件(?:\*\*)?\s*[：:]\s*(.*)$"
+)
+PHASE_PATTERNS = (
+    ("P 计划", re.compile(r"^\s*(?:\*\*)?P\s*计划(?:\*\*)?\s*$")),
+    ("D 执行", re.compile(r"^\s*(?:\*\*)?D\s*执行(?:\*\*)?\s*$")),
+    ("C 检查", re.compile(r"^\s*(?:\*\*)?C\s*检查(?:\*\*)?\s*$")),
+    ("A 改进", re.compile(r"^\s*(?:\*\*)?A\s*改进(?:\*\*)?\s*$")),
+)
 GLOBAL_STEERING_RE = re.compile(
+    r"^\s*(?:\*\*)?全局转向条件(?:\*\*)?\s*(?:[（(][^）)]*[）)])?\s*[：:]"
+)
+GLOBAL_STEERING_LEGACY_RE = re.compile(
     r"^\s*(?:\*\*)?全局转向规则(?:\*\*)?\s*[：:]"
 )
+STEERING_BRANCHES = (
+    ("R1", "正常终止"),
+    ("R2", "异常终止"),
+    ("R3", "修正"),
+    ("R4", "重试"),
+    ("R5", "重新规划"),
+    ("R6", "升级"),
+)
+BLANK_CELL_VALUES = ("", "-", "—", "无", "略", "留空", "（留空）", "(留空)")
 BENEFICIARY_MARKERS = (
     "用户",
     "团队",
@@ -494,13 +534,25 @@ def has_observable_signal(text: str) -> bool:
     )
 
 
+def is_blank_cell(text: str) -> bool:
+    """判断单元格是否视为留空（含“沿用整体终态条件”）。"""
+    stripped = text.strip()
+    if stripped in BLANK_CELL_VALUES:
+        return True
+    return "沿用整体终态条件" in stripped
+
+
+def extract_dependency_refs(text: str) -> List[int]:
+    return [int(match) for match in re.findall(r"\d+", text)]
+
+
 def check_global_steering_rules(
     lines: List[str],
     table: Table,
     first_line_no: int,
     report: Report,
 ) -> bool:
-    """检查流程表之后是否紧跟全局转向规则，并检查五类分支是否齐全。"""
+    """检查关键任务表之后是否有全局转向条件，并检查 R1–R6 六类分支。"""
     steer_index = next(
         (
             index
@@ -510,22 +562,14 @@ def check_global_steering_rules(
         None,
     )
     if steer_index is None:
-        legacy_block = any(
-            re.match(
-                r"^\s*(?:\*\*)?(?:停止条件|转向条件)(?:\*\*)?\s*[：:]",
-                line,
-            )
-            for line in lines
-        )
-        if legacy_block:
+        if any(GLOBAL_STEERING_LEGACY_RE.match(line) for line in lines):
             report.error(
-                "### 流程 旧段名“停止条件/转向条件”已废弃，"
-                "请改为“**全局转向规则**：”"
+                "### 流程 旧段名“全局转向规则”已废弃，请改为"
+                "“全局转向条件（表内转向条件留空时沿用）：”并列出 R1–R6"
             )
         else:
             report.error(
-                "### 流程 缺少“**全局转向规则**：”段"
-                "（流程表后必须紧跟全局转向规则）"
+                "### 流程 缺少“全局转向条件（表内转向条件留空时沿用）：”段"
             )
         return False
 
@@ -533,60 +577,49 @@ def check_global_steering_rules(
         (line_no for _, line_no in table.rows), default=table.line_no
     ) - first_line_no
     if steer_index <= table_end_index:
-        report.error("### 流程 全局转向规则必须写在流程表之后")
+        report.error("### 流程 全局转向条件必须写在关键任务表之后")
         return False
 
-    between = [
-        index
-        for index in range(table_end_index + 1, steer_index)
-        if lines[index].strip()
-        and not lines[index].strip().startswith("<!--")
-    ]
-    if between:
-        report.warn(
-            f"### 流程 全局转向规则未紧跟流程表（中间有 {len(between)} 行其他内容）"
-        )
-
     remainder = GLOBAL_STEERING_RE.sub("", lines[steer_index]).strip()
-    extra_lines: List[str] = []
+    block_lines: List[str] = [remainder] if remainder else []
     for line in lines[steer_index + 1:]:
         stripped = line.strip()
         if not stripped:
-            if extra_lines:
-                break
             continue
         if stripped.startswith("#") or re.match(
-            r"^\*\*[^*]+\*\*\s*[：:]", stripped
+            r"^\*\*[^*]+\*\*\s*$", stripped
         ):
             break
-        extra_lines.append(stripped)
-    block_text = "\n".join([remainder] + extra_lines)
+        block_lines.append(stripped)
+    block_text = "\n".join(block_lines)
     if not block_text.strip():
-        report.error("### 流程 全局转向规则段为空")
+        report.error("### 流程 全局转向条件段为空")
         return False
 
-    missing = [
-        branch for branch in STEERING_BRANCHES if branch not in block_text
-    ]
-    if missing:
-        report.error(
-            "### 流程 全局转向规则未涵盖："
-            + "、".join(missing)
-            + "（应包含正常终止、异常终止、重试、修正、升级）"
+    ok = True
+    for code, name in STEERING_BRANCHES:
+        pattern = re.compile(rf"{code}\s*{re.escape(name)}")
+        matched_line = next(
+            (line for line in block_lines if pattern.search(line)), None
         )
-        return False
-
-    undefined = [
-        branch
-        for branch in STEERING_BRANCHES
-        if not re.search(rf"{re.escape(branch)}\s*[=:：]", block_text)
-    ]
-    if undefined:
-        report.warn(
-            "### 流程 全局转向规则分支未定义（缺“=”或“：”）："
-            + "、".join(undefined)
-        )
-    return True
+        if matched_line is None:
+            report.error(
+                f"### 流程 全局转向条件缺少 {code} {name}"
+                "（应包含 R1 正常终止、R2 异常终止、R3 修正、"
+                "R4 重试、R5 重新规划、R6 升级）"
+            )
+            ok = False
+            continue
+        match = pattern.search(matched_line)
+        tail = matched_line[match.end():] if match else ""
+        parts = re.split(r"[：:=]", tail, maxsplit=1)
+        definition = parts[1].strip() if len(parts) > 1 else ""
+        if len(definition) < 2:
+            report.warn(
+                f"### 流程 全局转向条件 {code} {name} 未定义处理方式"
+                "（缺“：”或内容）"
+            )
+    return ok
 
 
 def check_flow(
@@ -599,17 +632,36 @@ def check_flow(
         )
     tables = parse_tables(lines, first_line_no)
 
-    def is_flow_table(candidate: Table) -> bool:
+    def has_columns(candidate: Table, names) -> bool:
         return all(
-            column_index(candidate.header, name) is not None
-            for name in ("运转步骤", "做什么", "验收条件", "转向条件")
+            column_index(candidate.header, name) is not None for name in names
         )
 
     table: Optional[Table] = next(
-        (candidate for candidate in tables if is_flow_table(candidate)),
+        (
+            candidate
+            for candidate in tables
+            if has_columns(candidate, FLOW_COLUMNS)
+        ),
         None,
     )
     if table is None:
+        legacy = next(
+            (
+                candidate
+                for candidate in tables
+                if column_index(candidate.header, "运转步骤") is not None
+                or column_index(candidate.header, "做什么") is not None
+            ),
+            None,
+        )
+        if legacy is not None:
+            report.error(
+                "### 流程 流程表仍是旧版“运转步骤/做什么”列名，请改为"
+                "“关键任务 | 依赖 | 前馈（Guides） | 行动（Action） | "
+                "验收条件（Sensors） | 转向条件（Steering）”"
+            )
+            return result
         table = next(
             (
                 candidate
@@ -620,16 +672,10 @@ def check_flow(
         )
 
     if table is None:
-        legacy_header = any(
-            any("验收标准" in name for name in candidate.header)
-            for candidate in tables
+        report.error(
+            "### 流程 未找到包含“关键任务、依赖、前馈、行动、验收条件、"
+            "转向条件”列的流程表"
         )
-        if legacy_header:
-            report.error(
-                "### 流程 表头“验收标准”已废弃，请改用“验收条件”"
-            )
-        else:
-            report.error("### 流程 未找到包含“验收条件”列的表")
         return result
 
     duplicate_headers = [
@@ -640,10 +686,9 @@ def check_flow(
             "### 流程 表头列名重复：" + "、".join(sorted(duplicate_headers))
         )
 
-    step_index = column_index(table.header, "运转步骤")
-    action_index = column_index(table.header, "做什么")
-    criteria_index = column_index(table.header, "验收条件")
-    steering_index = column_index(table.header, "转向条件")
+    indices: Dict[str, Optional[int]] = {
+        name: column_index(table.header, name) for name in FLOW_COLUMNS
+    }
 
     label_ok = {
         "Guides": True,
@@ -651,123 +696,330 @@ def check_flow(
         "Sensors": True,
         "Steering": True,
     }
-    for label, link, index in (
-        ("运转步骤", "Guides", step_index),
-        ("做什么", "Action", action_index),
-        ("验收条件", "Sensors", criteria_index),
-        ("转向条件", "Steering", steering_index),
-    ):
+    for column, label in LOOP_LABELS:
+        index = indices[column]
         if index is None:
-            report.error(f"### 流程 表头缺少“{label}”列")
-            label_ok[link] = False
-        elif link.lower() not in table.header[index].lower():
+            report.error(f"### 流程 表头缺少“{column}”列")
+            label_ok[label] = False
+        elif label.lower() not in table.header[index].lower():
             report.error(
-                f"### 流程 表头“{label}”未标注对应环节“{link}”"
-                f"（应写成“{label}（{link}）”），缺标注不通过"
+                f"### 流程 表头“{column}”未标注对应环节“{label}”"
+                f"（应写成“{column}（{label}）”），缺标注不通过"
             )
-            label_ok[link] = False
+            label_ok[label] = False
+
+    for column in ("关键任务", "依赖"):
+        if indices[column] is None:
+            report.error(f"### 流程 表头缺少“{column}”列")
 
     seen: Dict[int, str] = {}
-    for label, link, index in (
-        ("运转步骤", "Guides", step_index),
-        ("做什么", "Action", action_index),
-        ("验收条件", "Sensors", criteria_index),
-        ("转向条件", "Steering", steering_index),
-    ):
+    for column in FLOW_COLUMNS:
+        index = indices[column]
         if index is None:
             continue
         if index in seen:
             report.error(
-                f"### 流程 列“{seen[index]}”与“{label}”指向同一列"
-                "（四列必须互不相同，不能用合并列）"
+                f"### 流程 列“{seen[index]}”与“{column}”指向同一列"
+                "（六列必须互不相同，不能用合并列）"
             )
-            label_ok[seen[index]] = False
-            label_ok[link] = False
         else:
-            seen[index] = link
+            seen[index] = column
 
     result.global_steering_ok = check_global_steering_rules(
         lines, table, first_line_no, report
     )
 
+    table_start = table.line_no - first_line_no
+    table_end = max(
+        (line_no for _, line_no in table.rows), default=table.line_no
+    ) - first_line_no
+
+    overall_pos: Optional[int] = None
+    overall_text = ""
+    for index, line in enumerate(lines):
+        match = OVERALL_STATE_RE.match(line)
+        if match:
+            overall_pos = index
+            overall_text = match.group(1).strip()
+            if not overall_text:
+                for later in range(index + 1, len(lines)):
+                    nxt = lines[later].strip()
+                    if not nxt:
+                        continue
+                    if (
+                        nxt.startswith("|")
+                        or nxt.startswith("#")
+                        or nxt.startswith("**")
+                    ):
+                        break
+                    overall_text = nxt
+                    break
+            break
+    if overall_pos is None:
+        report.error(
+            "### 流程 缺少“整体终态条件：……”（写在 P 计划下、关键任务表前）"
+        )
+    elif not overall_text:
+        report.error("### 流程 “整体终态条件”为空")
+    elif overall_pos > table_start:
+        report.warn("### 流程 整体终态条件应写在关键任务表之前")
+
+    phase_positions: Dict[str, int] = {}
+    for label, pattern in PHASE_PATTERNS:
+        pos = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if pattern.match(line)
+            ),
+            None,
+        )
+        if pos is None:
+            report.error(f"### 流程 缺少阶段标记“**{label}**”")
+        else:
+            phase_positions[label] = pos
     if (
-        step_index is None
-        or action_index is None
-        or criteria_index is None
-        or steering_index is None
+        "P 计划" in phase_positions
+        and phase_positions["P 计划"] > table_start
     ):
-        result.steps = len(table.rows)
-        return result
+        report.error("### 流程 “P 计划”应写在关键任务表之前")
+    for label in ("D 执行", "C 检查", "A 改进"):
+        if label in phase_positions and phase_positions[label] <= table_end:
+            report.error(f"### 流程 “{label}”应写在关键任务表之后")
+    found_order = [
+        phase_positions[label]
+        for label, _ in PHASE_PATTERNS
+        if label in phase_positions
+    ]
+    if found_order != sorted(found_order):
+        report.error(
+            "### 流程 阶段顺序错误，应为：P 计划 → D 执行 → C 检查 → A 改进"
+        )
+
+    steer_pos = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if GLOBAL_STEERING_RE.match(line)
+        ),
+        None,
+    )
+
+    def phase_block(label: str, next_labels: Tuple[str, ...]) -> str:
+        start = phase_positions.get(label)
+        if start is None:
+            return ""
+        ends = [
+            phase_positions[other]
+            for other in next_labels
+            if other in phase_positions and phase_positions[other] > start
+        ]
+        if steer_pos is not None and steer_pos > start:
+            ends.append(steer_pos)
+        end = min(ends) if ends else len(lines)
+        return "\n".join(lines[start + 1:end])
+
+    if "C 检查" in phase_positions:
+        c_text = phase_block("C 检查", ("A 改进",))
+        if c_text.strip() and "偏差" not in c_text:
+            report.warn(
+                "### 流程 C 检查 未写明记录事前判断与实际结果的偏差"
+            )
+    if "A 改进" in phase_positions:
+        a_text = phase_block("A 改进", ())
+        if a_text.strip() and "人工核实" not in a_text and "静默" not in a_text:
+            report.warn(
+                "### 流程 A 改进 未写明回灌修订须人工核实、不能静默修改"
+            )
 
     if not table.rows:
-        report.error("### 流程 表没有数据行")
+        report.error("### 流程 关键任务表没有数据行")
+        result.steps = 0
+        return result
+    if not all(indices[name] is not None for name in FLOW_COLUMNS):
+        result.steps = len(table.rows)
         return result
 
     guides_ok = label_ok["Guides"]
     action_ok = label_ok["Action"]
     sensors_ok = label_ok["Sensors"]
     steering_cells_ok = label_ok["Steering"]
-    for cells, line_no in table.rows:
-        step = cell(cells, step_index)
-        action = cell(cells, action_index)
-        criteria = cell(cells, criteria_index)
-        steering = cell(cells, steering_index)
 
-        if not step:
-            report.error(f"流程表第 {line_no} 行“运转步骤”为空")
+    tasks: List[dict] = []
+    for cells, line_no in table.rows:
+        task_cell = cell(cells, indices["关键任务"])
+        dep_cell = cell(cells, indices["依赖"])
+        guides = cell(cells, indices["前馈"])
+        action = cell(cells, indices["行动"])
+        criteria = cell(cells, indices["验收条件"])
+        steering = cell(cells, indices["转向条件"])
+
+        if not task_cell:
+            report.error(f"关键任务表第 {line_no} 行“关键任务”为空")
             guides_ok = False
-        if not action:
-            report.error(f"流程表第 {line_no} 行“做什么”为空")
-            action_ok = False
-        if not steering:
-            report.error(f"流程表第 {line_no} 行“转向条件”为空")
-            steering_cells_ok = False
-        elif steering in ("-", "—", "无", "略"):
-            report.error(
-                f"流程表第 {line_no} 行“转向条件”是占位值：{steering}"
-            )
-            steering_cells_ok = False
-        else:
-            destinations = re.split(r"→|->", steering)
-            if len(destinations) < 2:
-                report.warn(
-                    f"流程表第 {line_no} 行“转向条件”缺少明确去向：{steering}"
-                )
-            else:
-                destination = destinations[-1].strip("。；; ")
-                if not re.fullmatch(r"\d+", destination) and (
-                    len(destination) < 2
-                    or destination in VAGUE_STEERING_DESTINATIONS
-                ):
-                    report.warn(
-                        f"流程表第 {line_no} 行“转向条件”未给出明确去向："
-                        f"{steering}"
-                    )
-        if not criteria:
-            report.error(f"流程表第 {line_no} 行“验收条件”为空")
-            sensors_ok = False
             continue
-        if criteria in ("-", "—", "无", "略"):
+        match = TASK_NUM_RE.match(task_cell)
+        number: Optional[int] = None
+        if not match:
             report.error(
-                f"流程表第 {line_no} 行“验收条件”是占位值：{criteria}"
+                f"关键任务表第 {line_no} 行关键任务应以编号开头："
+                f"{task_cell[:30]}"
             )
-            sensors_ok = False
-        if len(criteria) < 8:
-            report.warn(
-                f"流程表第 {line_no} 行“验收条件”过短，可能无法观察：{criteria}"
+            guides_ok = False
+        else:
+            number = int(match.group(1))
+
+        freedom_match = FREEDOM_RE.search(task_cell)
+        level = freedom_match.group(1) if freedom_match else "中"
+        if not freedom_match:
+            report.error(
+                f"关键任务表第 {line_no} 行未标注（自由度：低/中/高）："
+                f"{task_cell[:30]}"
             )
-        vague = [word for word in VAGUE_WORDS if word in criteria]
-        if vague:
-            report.warn(
-                f"流程表第 {line_no} 行“验收条件”含不可判定词 "
-                + "、".join(vague)
-                + "，请改为可观察标准"
+            guides_ok = False
+
+        if not dep_cell:
+            report.error(
+                f"关键任务表第 {line_no} 行“依赖”为空（无则写“无”）"
             )
-        if not has_observable_signal(criteria):
-            report.warn(
-                f"流程表第 {line_no} 行“验收条件”未出现可执行信号"
-                "（退出码/存在/非空/计数/包含/≥/≤ 等），请补充可机器判断的标准"
+            guides_ok = False
+
+        required = FREEDOM_REQUIRED[level]
+        for column, value in (
+            ("前馈", guides),
+            ("行动", action),
+            ("验收条件", criteria),
+            ("转向条件", steering),
+        ):
+            if is_blank_cell(value):
+                if column in required:
+                    report.error(
+                        f"关键任务表第 {line_no} 行“{column}”为空"
+                        f"（自由度：{level} 时必填）"
+                    )
+                    if column == "前馈":
+                        guides_ok = False
+                    elif column == "行动":
+                        action_ok = False
+                    elif column == "验收条件":
+                        sensors_ok = False
+                    else:
+                        steering_cells_ok = False
+                continue
+            if column == "验收条件":
+                if len(value) < 8:
+                    report.warn(
+                        f"关键任务表第 {line_no} 行“验收条件”过短，"
+                        f"可能无法观察：{value}"
+                    )
+                vague = [word for word in VAGUE_WORDS if word in value]
+                if vague:
+                    report.warn(
+                        f"关键任务表第 {line_no} 行“验收条件”含不可判定词 "
+                        + "、".join(vague)
+                        + "，请改为可观察标准"
+                    )
+                if not has_observable_signal(value):
+                    report.warn(
+                        f"关键任务表第 {line_no} 行“验收条件”未出现可执行信号"
+                        "（退出码/存在/非空/计数/包含/≥/≤ 等），"
+                        "请补充可机器判断的标准"
+                    )
+            elif column == "转向条件":
+                destinations = re.split(r"→|->", value)
+                if len(destinations) < 2:
+                    report.warn(
+                        f"关键任务表第 {line_no} 行“转向条件”缺少明确去向："
+                        f"{value}"
+                    )
+                else:
+                    destination = destinations[-1].strip("。；; ")
+                    if not re.fullmatch(r"\d+", destination) and (
+                        len(destination) < 2
+                        or destination in VAGUE_STEERING_DESTINATIONS
+                    ):
+                        report.warn(
+                            f"关键任务表第 {line_no} 行“转向条件”未给出明确去向："
+                            f"{value}"
+                        )
+        tasks.append(
+            {
+                "line_no": line_no,
+                "number": number,
+                "dep_cell": dep_cell,
+            }
+        )
+
+    numbers = [t["number"] for t in tasks if t["number"] is not None]
+    duplicates = sorted({n for n in numbers if numbers.count(n) > 1})
+    if duplicates:
+        report.error(
+            "关键任务编号重复：" + "、".join(str(n) for n in duplicates)
+        )
+    number_set = set(numbers)
+    graph: Dict[int, List[int]] = {}
+    for item in tasks:
+        number = item["number"]
+        if number is None:
+            continue
+        refs = extract_dependency_refs(item["dep_cell"])
+        if not refs:
+            if "无" not in item["dep_cell"]:
+                report.error(
+                    f"关键任务表第 {item['line_no']} 行“依赖”应写“无”"
+                    f"或任务编号：{item['dep_cell']}"
+                )
+                guides_ok = False
+            graph[number] = []
+            continue
+        valid_refs: List[int] = []
+        for ref in refs:
+            if ref == number:
+                report.error(
+                    f"关键任务表第 {item['line_no']} 行“依赖”不能依赖自身：{ref}"
+                )
+                guides_ok = False
+            elif ref not in number_set:
+                report.error(
+                    f"关键任务表第 {item['line_no']} 行“依赖”引用了不存在的"
+                    f"关键任务：{ref}"
+                )
+                guides_ok = False
+            else:
+                valid_refs.append(ref)
+                if ref > number:
+                    report.warn(
+                        f"关键任务表第 {item['line_no']} 行依赖了编号更大的"
+                        f"任务 {ref}"
+                    )
+        graph[number] = valid_refs
+
+    def find_cycle(
+        node: int, visiting: List[int], visited: set
+    ) -> Optional[List[int]]:
+        if node in visiting:
+            return visiting[visiting.index(node):] + [node]
+        if node in visited:
+            return None
+        visiting.append(node)
+        for nxt in graph.get(node, []):
+            cycle = find_cycle(nxt, visiting, visited)
+            if cycle:
+                return cycle
+        visiting.pop()
+        visited.add(node)
+        return None
+
+    visited: set = set()
+    for number in sorted(graph):
+        cycle = find_cycle(number, [], visited)
+        if cycle:
+            report.error(
+                "关键任务依赖存在循环："
+                + " → ".join(str(n) for n in cycle)
             )
+            guides_ok = False
+            break
 
     result.guides_ok = guides_ok
     result.action_ok = action_ok
@@ -775,9 +1027,9 @@ def check_flow(
     result.steering_cells_ok = steering_cells_ok
     result.steps = len(table.rows)
     if result.steps < 3:
-        report.error(f"### 流程 仅 {result.steps} 步，至少 3 步")
+        report.error(f"### 流程 关键任务仅 {result.steps} 个，至少 3 个")
     elif result.steps < 4:
-        report.warn(f"### 流程 仅 {result.steps} 步，建议 4 步以上")
+        report.warn(f"### 流程 关键任务仅 {result.steps} 个，建议 4 个以上")
     return result
 
 
@@ -912,7 +1164,7 @@ def check_why_section(lines: List[str], report: Report) -> None:
             report.warn(f"## 为什么 未说明{label}")
 
 
-def check_constraints_soft(lines: List[str], report: Report) -> None:
+def check_constraints(lines: List[str], report: Report) -> None:
     text = "\n".join(lines)
     soft = [word for word in SOFT_CONSTRAINT_WORDS if word in text]
     if soft:
@@ -921,6 +1173,18 @@ def check_constraints_soft(lines: List[str], report: Report) -> None:
             + "、".join(soft)
             + "；硬约束留在约束，建议移到规则"
         )
+    if "边界" not in text:
+        report.warn("### 约束 未写明“边界”（哪些代价不能用来换取结果）")
+    if "硬约束" not in text:
+        report.warn("### 约束 未写明“硬约束”（无条件执行的整体限制）")
+    if not re.search(r"R2|异常终止", text):
+        report.warn("### 约束 未写明触碰约束后的去向（R2 异常终止）")
+
+
+def check_rules_routing(lines: List[str], report: Report) -> None:
+    text = "\n".join(lines)
+    if not re.search(r"R3|R6|修正|升级", text):
+        report.warn("### 规则 未写明违反规则后的去向（R3 或 R6）")
 
 
 def check_description(
@@ -1203,7 +1467,7 @@ def validate(
         bullets = count_bullets(content)
         if bullets < 3:
             report.error(f"### 约束 仅 {bullets} 条，至少 3 条")
-        check_constraints_soft(content, report)
+        check_constraints(content, report)
 
     rules = next(
         (heading for heading in h3s if heading.title == "规则"), None
@@ -1223,6 +1487,7 @@ def validate(
                 f"### 规则 含 {numbered} 条编号项；"
                 "按约定改为横杠列表（流程步骤保留编号）"
             )
+        check_rules_routing(content, report)
 
     check_duplicate_lines(section_contents, report)
 
@@ -1272,7 +1537,7 @@ def validate(
     h3_found = sum(1 for required in REQUIRED_H3 if required in h3_titles)
     print(
         f"固定结构: H1={len(h1s)} / H2={h2_found}/{len(REQUIRED_H2)} / "
-        f"H3={h3_found}/{len(REQUIRED_H3)}    流程步骤: {flow_result.steps} 步"
+        f"H3={h3_found}/{len(REQUIRED_H3)}    关键任务: {flow_result.steps} 个"
     )
     print(
         f"正文: {line_count} 行 / 约 {estimated_tokens} token    "
@@ -1332,25 +1597,56 @@ version: 1.0.0
 
 ## 怎么做
 
+先填“是什么、为什么”，再定“约束、规则”，然后按 P→D→C→A 推进
+
 ### 流程
 
-| 运转步骤（Guides） | 做什么（Action） | 验收条件（Sensors） | 转向条件（Steering） |
-| --- | --- | --- | --- |
-| 1. 准备 | 读取输入 | 目标文件存在且非空 | 通过→2；不通过→修正 |
-| 2. 执行 | 运行脚本 | 脚本退出码 0 且输出非空 | 通过→3；不通过→重试 |
-| 3. 校验 | 检查结果 | 错误 0，计数 ≥1 | 通过→4；不通过→修正 |
-| 4. 交付 | 输出报告 | 报告文件存在且非空 | 通过→正常终止；不通过→修正 |
+将要素和连接关系组成一个稳定可靠智能的运转飞轮
 
-**全局转向规则**：正常终止=交付；异常终止=停止；重试=换法；修正=最小修正；升级=3 轮升级
+**P 计划**
+
+整体终态条件：目标技能通过校验且报告已交付
+
+| 关键任务 | 依赖 | 前馈（Guides） | 行动（Action） | 验收条件（Sensors） | 转向条件（Steering） |
+| --- | --- | --- | --- | --- | --- |
+| 1. 准备（自由度：中） | 无 | 读输入 | 读取输入 | 目标文件存在且非空 | 通过→2；不通过→R3 修正 |
+| 2. 执行（自由度：低） | 1 | 按脚本执行 | 运行脚本 | 脚本退出码 0 且输出非空 | 通过→3；不通过→R4 重试 |
+| 3. 校验（自由度：中） | 2 | 检查结果 | 检查结果 | 错误 0，计数 ≥1 | 通过→4；不通过→R3 修正 |
+| 4. 交付（自由度：高） | 3 | 交付结果 | 输出报告 |  | 通过→R1 正常终止 |
+
+**D 执行**
+
+按依赖顺序推进关键任务：依赖满足后执行行动，每个任务内部走内层操控循环
+
+**C 检查**
+
+对照整体终态条件做整体验收，记录事前判断与实际结果的偏差
+
+**A 改进**
+
+整体通过则交付并总结；偏差回灌修订须人工核实，不能静默修改；未通过按全局转向条件路由
+
+全局转向条件（表内转向条件留空时沿用）：
+
+- R1 正常终止：交付并结束
+- R2 异常终止：停止并列出待确认问题
+- R3 修正（内层）：最小修正后重验
+- R4 重试（内层）：换法重试
+- R5 重新规划（回外层 P）：回到 P 修正关键任务表与整体终态条件
+- R6 升级（跳出双层循环）：停止并升级给人
 
 ### 约束
 
-- 不写密钥
-- 不覆盖未确认内容
-- 不引入第三方依赖
-- 不跳过失败步骤
+边界与硬约束：边界是哪些代价不能用来换取结果，硬约束是无条件执行的整体限制；触碰任一项即停止并按全局转向条件处理（R2）
+
+- 边界：不写密钥
+- 边界：不覆盖未确认内容
+- 硬约束：不引入第三方依赖
+- 硬约束：不跳过失败步骤
 
 ### 规则
+
+违反规则按全局转向条件处理（R3 或 R6）
 
 - 规则一：保持单一职责
 - 规则二：命名使用 kebab-case
@@ -1420,6 +1716,23 @@ def run_self_tests() -> int:
         results.append((name, ok, output if not ok else ""))
 
     base = SELF_TEST_SKILL
+    base_desc = (
+        "当用户说“创建技能”“写个技能”“评审技能”时使用；"
+        "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B"
+    )
+    header = (
+        "| 关键任务 | 依赖 | 前馈（Guides） | 行动（Action） | "
+        "验收条件（Sensors） | 转向条件（Steering） |"
+    )
+    steering_block = (
+        "- R1 正常终止：交付并结束\n"
+        "- R2 异常终止：停止并列出待确认问题\n"
+        "- R3 修正（内层）：最小修正后重验\n"
+        "- R4 重试（内层）：换法重试\n"
+        "- R5 重新规划（回外层 P）：回到 P 修正关键任务表与整体终态条件\n"
+        "- R6 升级（跳出双层循环）：停止并升级给人\n"
+    )
+
     check("valid-baseline", base, expect_errors=0, expect_warnings=0, code=0)
     check(
         "valid-inline-comment",
@@ -1431,11 +1744,8 @@ def run_self_tests() -> int:
     check(
         "valid-block-scalar",
         base.replace(
-            "description: 当用户说“创建技能”“写个技能”“评审技能”时使用；"
-            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
-            "description: |\n"
-            "  当用户说“创建技能”“写个技能”“评审技能”时使用；"
-            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            "description: " + base_desc,
+            "description: |\n  " + base_desc,
         ),
         expect_errors=0,
         expect_warnings=0,
@@ -1444,14 +1754,13 @@ def run_self_tests() -> int:
     check(
         "valid-fenced-content",
         base.replace(
-            "| 运转步骤（Guides）",
+            header,
             "```markdown\n"
-            "| 运转步骤（Guides） | 做什么（Action） | "
-            "验收条件（Sensors） | 转向条件（Steering） |\n"
-            "| --- | --- | --- | --- |\n"
-            "| 0. 示例 | 示例 | 示例 | 示例 |\n"
+            + header
+            + "\n| --- | --- | --- | --- | --- | --- |\n"
+            "| 0. 示例（自由度：低） | 无 | 示例 | 示例 | 示例 | 示例 |\n"
             "```\n\n"
-            "| 运转步骤（Guides）",
+            + header,
         ),
         expect_errors=0,
         expect_warnings=0,
@@ -1469,9 +1778,9 @@ def run_self_tests() -> int:
     check(
         "valid-interfering-table",
         base.replace(
-            "| 运转步骤（Guides）",
+            header,
             "| 模式 | 验收条件 |\n| --- | --- |\n| 新建 | 结构完整 |\n\n"
-            "| 运转步骤（Guides）",
+            + header,
         ),
         expect_errors=0,
         expect_warnings=0,
@@ -1504,14 +1813,32 @@ def run_self_tests() -> int:
         expect_warnings=0,
         code=0,
     )
+    check(
+        "valid-high-freedom-blank",
+        base.replace(
+            "| 4. 交付（自由度：高） | 3 | 交付结果 | 输出报告 |  | "
+            "通过→R1 正常终止 |",
+            "| 4. 交付（自由度：高） | 3 | 交付结果 |  |  |  |",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+
+    check(
+        "valid-medium-action-blank",
+        base.replace(
+            "| 读输入 | 读取输入 | 目标文件存在且非空 |",
+            "| 读输入 |  | 目标文件存在且非空 |",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
 
     check(
         "defect-no-description",
-        base.replace(
-            "description: 当用户说“创建技能”“写个技能”“评审技能”时使用；"
-            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B\n",
-            "",
-        ),
+        base.replace("description: " + base_desc + "\n", ""),
         expect_errors=1,
         contains="缺少 description",
         code=1,
@@ -1519,8 +1846,7 @@ def run_self_tests() -> int:
     check(
         "defect-trigger-boundary",
         base.replace(
-            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
-            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            base_desc,
             "产出X；不要用于“清洗数据”“去重数据”“格式转换”",
         ),
         expect_errors=0,
@@ -1530,8 +1856,7 @@ def run_self_tests() -> int:
     check(
         "defect-no-output",
         base.replace(
-            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
-            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            base_desc,
             "当用户说“创建技能”“写个技能”“评审技能”时使用；"
             "不要用于执行任务A，也不要用于执行任务B",
         ),
@@ -1542,8 +1867,7 @@ def run_self_tests() -> int:
     check(
         "defect-single-exclusion",
         base.replace(
-            "当用户说“创建技能”“写个技能”“评审技能”时使用；"
-            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B",
+            base_desc,
             "当用户说“创建技能”“写个技能”“评审技能”时使用；"
             "产出技能目录与评审报告；不要用于执行任务A",
         ),
@@ -1553,30 +1877,139 @@ def run_self_tests() -> int:
     )
     check(
         "defect-weak-steering",
-        base.replace(
-            "通过→2；不通过→修正", "失败就停"
-        ),
+        base.replace("通过→2；不通过→R3 修正", "失败就停"),
         expect_errors=0,
         contains="缺少明确去向",
         code=0,
     )
     check(
         "defect-vague-arrow",
-        base.replace("通过→2；不通过→修正", "失败→停"),
+        base.replace("通过→2；不通过→R3 修正", "失败→停"),
         expect_errors=0,
         contains="未给出明确去向",
         code=0,
     )
     check(
         "defect-negated-branches",
+        base.replace(steering_block, "- 以上分支均省略\n"),
+        expect_errors=6,
+        contains="全局转向条件缺少 R1 正常终止",
+        code=1,
+    )
+    check(
+        "defect-missing-r5",
         base.replace(
-            "正常终止=交付；异常终止=停止；重试=换法；"
-            "修正=最小修正；升级=3 轮升级",
-            "正常终止=交付；异常终止=停止；不重试；不修正；不升级",
+            "- R5 重新规划（回外层 P）："
+            "回到 P 修正关键任务表与整体终态条件\n",
+            "",
         ),
-        expect_errors=0,
-        contains="分支未定义",
-        code=0,
+        expect_errors=1,
+        contains="缺少 R5 重新规划",
+        code=1,
+    )
+    check(
+        "defect-legacy-steering",
+        base.replace(
+            "全局转向条件（表内转向条件留空时沿用）：",
+            "全局转向规则：",
+        ),
+        expect_errors=1,
+        contains="旧段名",
+        code=1,
+    )
+    check(
+        "defect-legacy-flow-header",
+        base.replace(
+            header,
+            "| 运转步骤（Guides） | 做什么（Action） | "
+            "验收条件（Sensors） | 转向条件（Steering） |",
+        ),
+        expect_errors=1,
+        contains="旧版",
+        code=1,
+    )
+    check(
+        "defect-missing-overall-state",
+        base.replace("整体终态条件：目标技能通过校验且报告已交付\n", ""),
+        expect_errors=1,
+        contains="缺少“整体终态条件",
+        code=1,
+    )
+    check(
+        "defect-missing-phase",
+        base.replace(
+            "**D 执行**\n\n"
+            "按依赖顺序推进关键任务：依赖满足后执行行动，"
+            "每个任务内部走内层操控循环\n\n",
+            "",
+        ),
+        expect_errors=1,
+        contains="缺少阶段标记“**D 执行**”",
+        code=1,
+    )
+    check(
+        "defect-missing-freedom",
+        base.replace("1. 准备（自由度：中）", "1. 准备"),
+        expect_errors=1,
+        contains="未标注（自由度：低/中/高）",
+        code=1,
+    )
+    check(
+        "defect-invalid-dependency",
+        base.replace(
+            "| 2. 执行（自由度：低） | 1 |",
+            "| 2. 执行（自由度：低） | 9 |",
+        ),
+        expect_errors=1,
+        contains="不存在的关键任务：9",
+        code=1,
+    )
+    check(
+        "defect-dependency-cycle",
+        base.replace(
+            "| 1. 准备（自由度：中） | 无 |",
+            "| 1. 准备（自由度：中） | 2 |",
+        ),
+        expect_errors=1,
+        contains="依赖存在循环",
+        code=1,
+    )
+    check(
+        "defect-low-freedom-blank",
+        base.replace(
+            "| 按脚本执行 | 运行脚本 |",
+            "| 按脚本执行 | — |",
+        ),
+        expect_errors=1,
+        contains="“行动”为空",
+        code=1,
+    )
+    check(
+        "defect-missing-column",
+        base.replace(header, header.replace("| 依赖 |", "| 前置 |")),
+        expect_errors=1,
+        contains="表头缺少“依赖”列",
+        code=1,
+    )
+    check(
+        "defect-merged-columns",
+        base.replace(
+            header,
+            header.replace(
+                "验收条件（Sensors） | 转向条件（Steering）",
+                "验收条件（Sensors）/转向条件（Steering）",
+            ),
+        ),
+        expect_errors=1,
+        contains="缺少“转向条件”列",
+        code=1,
+    )
+    check(
+        "defect-unlabeled-guides",
+        base.replace(header, header.replace("前馈（Guides）", "前馈")),
+        expect_errors=1,
+        contains="未标注对应环节“Guides”",
+        code=1,
     )
     check(
         "defect-duplicate-h2",
@@ -1586,32 +2019,6 @@ def run_self_tests() -> int:
         ),
         expect_errors=1,
         contains="出现 2 次",
-        code=1,
-    )
-    check(
-        "defect-merged-columns",
-        base.replace(
-            "| 运转步骤（Guides） | 做什么（Action） | "
-            "验收条件（Sensors） | 转向条件（Steering） |",
-            "| 运转步骤（Guides） | 做什么（Action） | "
-            "验收条件（Sensors）/转向条件（Steering） |",
-        ).replace(
-            "| --- | --- | --- | --- |", "| --- | --- | --- |"
-        ).replace(
-            "| 1. 准备 | 读取输入 | 目标文件存在且非空 | 通过→2；不通过→修正 |",
-            "| 1. 准备 | 读取输入 | 目标文件存在且非空 |",
-        ).replace(
-            "| 2. 执行 | 运行脚本 | 脚本退出码 0 且输出非空 | 通过→3；不通过→重试 |",
-            "| 2. 执行 | 运行脚本 | 脚本退出码 0 且输出非空 |",
-        ).replace(
-            "| 3. 校验 | 检查结果 | 错误 0，计数 ≥1 | 通过→4；不通过→修正 |",
-            "| 3. 校验 | 检查结果 | 错误 0，计数 ≥1 |",
-        ).replace(
-            "| 4. 交付 | 输出报告 | 报告文件存在且非空 | 通过→正常终止；不通过→修正 |",
-            "| 4. 交付 | 输出报告 | 报告文件存在且非空 |",
-        ),
-        expect_errors=None,
-        contains="转向条件",
         code=1,
     )
     check(
@@ -1646,13 +2053,10 @@ def run_self_tests() -> int:
     )
     check(
         "valid-allow-no-description",
-        base.replace(
-            "description: 当用户说“创建技能”“写个技能”“评审技能”时使用；"
-            "产出技能目录与评审报告；不要用于执行任务A，也不要用于执行任务B\n",
-            "",
-        ),
+        base.replace("description: " + base_desc + "\n", ""),
         allow_no_description=True,
         expect_errors=0,
+        expect_warnings=0,
         contains="已按 --allow-no-description 放行",
         code=0,
     )
@@ -1669,6 +2073,53 @@ def run_self_tests() -> int:
         expect_errors=1,
         contains="缺少平台字段",
         code=1,
+    )
+    check(
+        "defect-constraint-soft",
+        base.replace("- 边界：不写密钥", "- 建议尽量不写密钥"),
+        expect_errors=0,
+        contains="软性措辞",
+        code=0,
+    )
+    check(
+        "defect-constraint-r2",
+        base.replace(
+            "触碰任一项即停止并按全局转向条件处理（R2）",
+            "触碰任一项即停止",
+        ),
+        expect_errors=0,
+        contains="R2 异常终止",
+        code=0,
+    )
+    check(
+        "defect-rules-routing",
+        base.replace(
+            "违反规则按全局转向条件处理（R3 或 R6）\n\n",
+            "",
+        ),
+        expect_errors=0,
+        contains="R3 或 R6",
+        code=0,
+    )
+    check(
+        "defect-self-dependency",
+        base.replace(
+            "| 2. 执行（自由度：低） | 1 |",
+            "| 2. 执行（自由度：低） | 2 |",
+        ),
+        expect_errors=1,
+        contains="不能依赖自身",
+        code=1,
+    )
+    check(
+        "defect-a-no-human-check",
+        base.replace(
+            "整体通过则交付并总结；偏差回灌修订须人工核实，不能静默修改；未通过按全局转向条件路由",
+            "整体通过则交付并总结；未通过按全局转向条件路由",
+        ),
+        expect_errors=0,
+        contains="人工核实",
+        code=0,
     )
     check(
         "defect-total-tokens",
@@ -1688,7 +2139,6 @@ def run_self_tests() -> int:
             print(detail)
     print(f"self-test: {passed}/{len(results)} passed")
     return 0 if passed == len(results) else 1
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(
