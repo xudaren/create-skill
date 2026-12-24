@@ -13,6 +13,7 @@
   平台专属字段只在 --check-own-frontmatter 时额外检查；
 - description 是否在排除边界之前写了触发短语与产出，是否含至少 3 个
   引号触发短语、至少 2 个排除场景，以及是否超过 1024 字符；
+- 关键任务至少 1 个；为什么、约束、规则不设条数下限，只检查内容有效性；
 - 流程是否包含整体终态条件、P 计划 / D 执行 / C 检查 / A 改进四个阶段；
 - 关键任务表头是否为 关键任务、依赖、前馈（Guides）、行动（Action）、
   验收条件（Sensors）、转向条件（Steering）六列，缺列或合并列报错；
@@ -23,8 +24,10 @@
 - 全局转向条件 R1–R6（正常终止/异常终止/修正/重试/重新规划/升级）
   是否齐全并用 = 或 ：定义；
 - 五段是否各司其职：是什么是否包含输入/输出与调用方式，为什么写清
-  受益者/场景/问题/价值，约束只写边界与硬约束并指向 R2，规则指向 R3/R6，
+  受益者/场景/问题/价值，约束只写边界与硬约束，规则只写整体规则与最佳实践，
   跨章节是否有明显重复；
+- C 检查是否写明核对约束与规则（触碰约束→R2；违反规则→R3 或 R6）
+  并记录事前判断与实际结果的偏差；
 - 资源引用是否存在、是否在“是什么”的“工具/资源”中列出，
   以及是否存在未引用文件；兼容 Windows 反斜杠/绝对路径；
 - 正文是否超过 500 行 / 约 5000 token 的拐点；另对含 frontmatter 的
@@ -402,13 +405,6 @@ def iter_unfenced(lines: List[str]):
             continue
         if not in_fence:
             yield line
-
-
-def count_bullets(lines: List[str]) -> int:
-    return sum(
-        1 for line in iter_unfenced(lines)
-        if re.match(r"^\s*[-*+]\s+\S", line)
-    )
 
 
 def count_numbered(lines: List[str]) -> int:
@@ -825,6 +821,13 @@ def check_flow(
             report.warn(
                 "### 流程 C 检查 未写明记录事前判断与实际结果的偏差"
             )
+        if c_text.strip() and (
+            "约束" not in c_text or "规则" not in c_text
+        ):
+            report.warn(
+                "### 流程 C 检查 未写明核对约束与规则"
+                "（触碰约束→R2；违反规则→R3 或 R6）"
+            )
     if "A 改进" in phase_positions:
         a_text = phase_block("A 改进", ())
         if a_text.strip() and "人工核实" not in a_text and "静默" not in a_text:
@@ -1026,10 +1029,6 @@ def check_flow(
     result.sensors_ok = sensors_ok
     result.steering_cells_ok = steering_cells_ok
     result.steps = len(table.rows)
-    if result.steps < 3:
-        report.error(f"### 流程 关键任务仅 {result.steps} 个，至少 3 个")
-    elif result.steps < 4:
-        report.warn(f"### 流程 关键任务仅 {result.steps} 个，建议 4 个以上")
     return result
 
 
@@ -1165,7 +1164,9 @@ def check_why_section(lines: List[str], report: Report) -> None:
 
 
 def check_constraints(lines: List[str], report: Report) -> None:
-    text = "\n".join(lines)
+    text = "\n".join(lines).strip()
+    if text in ("无", "无。"):
+        return
     soft = [word for word in SOFT_CONSTRAINT_WORDS if word in text]
     if soft:
         report.warn(
@@ -1177,14 +1178,6 @@ def check_constraints(lines: List[str], report: Report) -> None:
         report.warn("### 约束 未写明“边界”（哪些代价不能用来换取结果）")
     if "硬约束" not in text:
         report.warn("### 约束 未写明“硬约束”（无条件执行的整体限制）")
-    if not re.search(r"R2|异常终止", text):
-        report.warn("### 约束 未写明触碰约束后的去向（R2 异常终止）")
-
-
-def check_rules_routing(lines: List[str], report: Report) -> None:
-    text = "\n".join(lines)
-    if not re.search(r"R3|R6|修正|升级", text):
-        report.warn("### 规则 未写明违反规则后的去向（R3 或 R6）")
 
 
 def check_description(
@@ -1438,9 +1431,8 @@ def validate(
     if why is not None:
         content = section_lines(lines, headings, why, 2)
         section_contents["为什么"] = content
-        bullets = count_bullets(content)
-        if bullets < 3:
-            report.error(f"## 为什么 仅 {bullets} 条要点，至少 3 条")
+        if not meaningful_lines(content):
+            report.error("## 为什么 为空")
         check_why_section(content, report)
 
     flow = next(
@@ -1464,9 +1456,8 @@ def validate(
     if constraints is not None:
         content = section_lines(lines, headings, constraints, 3)
         section_contents["约束"] = content
-        bullets = count_bullets(content)
-        if bullets < 3:
-            report.error(f"### 约束 仅 {bullets} 条，至少 3 条")
+        if not meaningful_lines(content):
+            report.error("### 约束 为空（没有则写“无”）")
         check_constraints(content, report)
 
     rules = next(
@@ -1475,19 +1466,14 @@ def validate(
     if rules is not None:
         content = section_lines(lines, headings, rules, 3)
         section_contents["规则"] = content
-        bullets = count_bullets(content)
+        if not meaningful_lines(content):
+            report.error("### 规则 为空（没有则写“无”）")
         numbered = count_numbered(content)
-        total = bullets + numbered
-        if total < 3:
-            report.error(f"### 规则 仅 {total} 条，至少 3 条")
-        elif bullets < 5 and not numbered:
-            report.warn(f"### 规则 仅 {bullets} 条，建议 5 条以上")
         if numbered:
             report.warn(
                 f"### 规则 含 {numbered} 条编号项；"
                 "按约定改为横杠列表（流程步骤保留编号）"
             )
-        check_rules_routing(content, report)
 
     check_duplicate_lines(section_contents, report)
 
@@ -1620,7 +1606,7 @@ version: 1.0.0
 
 **C 检查**
 
-对照整体终态条件做整体验收，记录事前判断与实际结果的偏差
+对照整体终态条件做整体验收，并核对约束与规则（触碰约束→R2；违反规则→R3 或 R6），记录事前判断与实际结果的偏差
 
 **A 改进**
 
@@ -1630,14 +1616,14 @@ version: 1.0.0
 
 - R1 正常终止：交付并结束
 - R2 异常终止：停止并列出待确认问题
-- R3 修正（内层）：最小修正后重验
+- R3 修正（内层）：最小修正后重验，或违反规则但可最小修正时最小修正后重验
 - R4 重试（内层）：换法重试
 - R5 重新规划（回外层 P）：回到 P 修正关键任务表与整体终态条件
-- R6 升级（跳出双层循环）：停止并升级给人
+- R6 升级（跳出双层循环）：停止并升级给人，或违反规则且无法自行修正时停止并升级
 
 ### 约束
 
-边界与硬约束：边界是哪些代价不能用来换取结果，硬约束是无条件执行的整体限制；触碰任一项即停止并按全局转向条件处理（R2）
+边界与硬约束：边界是哪些代价不能用来换取结果，硬约束是无条件执行的整体限制
 
 - 边界：不写密钥
 - 边界：不覆盖未确认内容
@@ -1645,8 +1631,6 @@ version: 1.0.0
 - 硬约束：不跳过失败步骤
 
 ### 规则
-
-违反规则按全局转向条件处理（R3 或 R6）
 
 - 规则一：保持单一职责
 - 规则二：命名使用 kebab-case
@@ -1727,10 +1711,10 @@ def run_self_tests() -> int:
     steering_block = (
         "- R1 正常终止：交付并结束\n"
         "- R2 异常终止：停止并列出待确认问题\n"
-        "- R3 修正（内层）：最小修正后重验\n"
+        "- R3 修正（内层）：最小修正后重验，或违反规则但可最小修正时最小修正后重验\n"
         "- R4 重试（内层）：换法重试\n"
         "- R5 重新规划（回外层 P）：回到 P 修正关键任务表与整体终态条件\n"
-        "- R6 升级（跳出双层循环）：停止并升级给人\n"
+        "- R6 升级（跳出双层循环）：停止并升级给人，或违反规则且无法自行修正时停止并升级\n"
     )
 
     check("valid-baseline", base, expect_errors=0, expect_warnings=0, code=0)
@@ -1834,6 +1818,92 @@ def run_self_tests() -> int:
         expect_errors=0,
         expect_warnings=0,
         code=0,
+    )
+    check(
+        "valid-single-task",
+        lambda _root: "\n".join(
+            line
+            for line in base.splitlines()
+            if not line.startswith(("| 2. ", "| 3. ", "| 4. "))
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-two-constraints",
+        base.replace("- 边界：不覆盖未确认内容\n", "").replace(
+            "- 硬约束：不跳过失败步骤\n", ""
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-no-constraints",
+        base.replace(
+            "边界与硬约束：边界是哪些代价不能用来换取结果，"
+            "硬约束是无条件执行的整体限制\n\n"
+            "- 边界：不写密钥\n"
+            "- 边界：不覆盖未确认内容\n"
+            "- 硬约束：不引入第三方依赖\n"
+            "- 硬约束：不跳过失败步骤",
+            "无",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-no-rules",
+        base.replace(
+            "- 规则一：保持单一职责\n"
+            "- 规则二：命名使用 kebab-case\n"
+            "- 规则三：流程每步有验收\n"
+            "- 规则四：资源按需引用\n"
+            "- 规则五：交付前运行校验",
+            "无",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-one-rule",
+        base.replace(
+            "- 规则二：命名使用 kebab-case\n"
+            "- 规则三：流程每步有验收\n"
+            "- 规则四：资源按需引用\n"
+            "- 规则五：交付前运行校验\n",
+            "",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-two-why-bullets",
+        base.replace(
+            "- **问题**：没有统一结构，过程不可复现\n"
+            "- **价值**：可预测、可维护",
+            "- **问题与价值**：没有问题，可预测、可维护",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "defect-empty-why",
+        base.replace(
+            "帮团队把可复用做法固化成技能\n\n"
+            "- **场景**：新建或修改技能时\n"
+            "- **问题**：没有统一结构，过程不可复现\n"
+            "- **价值**：可预测、可维护",
+            "",
+        ),
+        expect_errors=1,
+        contains="## 为什么 为空",
+        code=1,
     )
 
     check(
@@ -2082,23 +2152,13 @@ def run_self_tests() -> int:
         code=0,
     )
     check(
-        "defect-constraint-r2",
+        "defect-c-no-constraint-check",
         base.replace(
-            "触碰任一项即停止并按全局转向条件处理（R2）",
-            "触碰任一项即停止",
-        ),
-        expect_errors=0,
-        contains="R2 异常终止",
-        code=0,
-    )
-    check(
-        "defect-rules-routing",
-        base.replace(
-            "违反规则按全局转向条件处理（R3 或 R6）\n\n",
+            "并核对约束与规则（触碰约束→R2；违反规则→R3 或 R6）",
             "",
         ),
         expect_errors=0,
-        contains="R3 或 R6",
+        contains="核对约束与规则",
         code=0,
     )
     check(
