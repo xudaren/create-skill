@@ -1,0 +1,9 @@
+{
+  "newFileLocation": "current",
+  "attachmentFolderPath": "attachments",
+  "newLinkFormat": "relative",
+  "alwaysUpdateLinks": true,
+  "useMarkdownLinks": true,
+  "showUnsupportedFiles": true,
+  "spellcheck": false
+}

@@ -1,0 +1,258 @@
+{
+  "main": {
+    "id": "72f361e29220aa43",
+    "type": "split",
+    "children": [
+      {
+        "id": "8fce29a004c5f60b",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "a42f2e9a90ed0f4f",
+            "type": "leaf",
+            "state": {
+              "type": "canvas",
+              "state": {
+                "file": "时空信息能量系统/连接关系/科技.canvas",
+                "viewState": {
+                  "x": 442.88489349912766,
+                  "y": 204.77473570389773,
+                  "zoom": -0.6666666666666666
+                }
+              },
+              "icon": "lucide-layout-dashboard",
+              "title": "科技"
+            }
+          },
+          {
+            "id": "3042d82c5d3c75b2",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "知行框架/知行框架.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "知行框架"
+            }
+          }
+        ],
+        "currentTab": 1
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "0b69eba8162bbbb0",
+    "type": "split",
+    "children": [
+      {
+        "id": "d49be0433f15ce6a",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "31149c19ec92e8eb",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {
+                "sortOrder": "alphabetical",
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-folder-closed",
+              "title": "文件列表"
+            }
+          },
+          {
+            "id": "d857f87b0b1b937b",
+            "type": "leaf",
+            "state": {
+              "type": "search",
+              "state": {
+                "query": "",
+                "matchingCase": false,
+                "explainSearch": false,
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical"
+              },
+              "icon": "lucide-search",
+              "title": "搜索"
+            }
+          },
+          {
+            "id": "97dd403df2473bb4",
+            "type": "leaf",
+            "state": {
+              "type": "bookmarks",
+              "state": {
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-bookmark",
+              "title": "书签"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 334.5
+  },
+  "right": {
+    "id": "9947d0d12730fb05",
+    "type": "split",
+    "children": [
+      {
+        "id": "7fb228452858113d",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "442a73f2873a1e38",
+            "type": "leaf",
+            "state": {
+              "type": "backlink",
+              "state": {
+                "file": "知行框架/知行框架.md",
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical",
+                "showSearch": false,
+                "searchQuery": "",
+                "backlinkCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-coming-in",
+              "title": "反向链接"
+            }
+          },
+          {
+            "id": "bfe6586ea77bdd4b",
+            "type": "leaf",
+            "state": {
+              "type": "outgoing-link",
+              "state": {
+                "file": "知行框架/知行框架.md",
+                "linksCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-going-out",
+              "title": "出链"
+            }
+          },
+          {
+            "id": "5c3614ddeb5bdd4e",
+            "type": "leaf",
+            "state": {
+              "type": "tag",
+              "state": {
+                "sortOrder": "frequency",
+                "useHierarchy": true,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-tags",
+              "title": "标签"
+            }
+          },
+          {
+            "id": "94c5e87d95635782",
+            "type": "leaf",
+            "state": {
+              "type": "all-properties",
+              "state": {
+                "sortOrder": "frequency",
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-archive",
+              "title": "添加笔记属性"
+            }
+          },
+          {
+            "id": "8b321717aa7ebff9",
+            "type": "leaf",
+            "state": {
+              "type": "outline",
+              "state": {
+                "file": "知行框架/知行框架.md",
+                "followCursor": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-list",
+              "title": "大纲"
+            }
+          }
+        ],
+        "currentTab": 4
+      }
+    ],
+    "direction": "horizontal",
+    "width": 336.5
+  },
+  "left-ribbon": {
+    "hiddenItems": {
+      "switcher:打开快速切换": false,
+      "graph:查看关系图谱": false,
+      "canvas:新建白板": false,
+      "daily-notes:打开/创建今天的日记": false,
+      "templates:插入模板": false,
+      "command-palette:打开命令面板": false,
+      "bases:新建数据库": false
+    }
+  },
+  "active": "3042d82c5d3c75b2",
+  "lastOpenFiles": [
+    "知行框架/知行框架.md.tmp.42836.4cc11c7337c9",
+    "知行框架/知行框架.md.tmp.42836.8f43e4aaafab",
+    "知行框架/知行框架.md.tmp.42836.bac95a1294bd",
+    "知行框架/知行框架.md.tmp.42836.8fb90d094c42",
+    "知行框架/知行框架.md.tmp.42836.92c945db2346",
+    "知行框架/知行框架.md.tmp.42836.2206d8ba9a80",
+    "知行框架/知行框架.md.tmp.42836.4038fde45e3e",
+    "知行框架/知行框架.md.tmp.42836.f1c10e7aa940",
+    "知行框架/知行框架.md.tmp.42836.6f5f655ff6bd",
+    "知行框架/知行框架.md.tmp.42836.31ce71d50a3c",
+    "知行框架/知行框架.md.tmp.42836.50047247d54c",
+    "时空信息能量系统/要素/时间.canvas",
+    "时空信息能量系统/要素/时间.md",
+    "时空信息能量系统/要素/人.md",
+    "时空信息能量系统/要素/人.canvas",
+    "时空信息能量系统/要素/能量.md",
+    "时空信息能量系统/要素/能量.canvas",
+    "时空信息能量系统/要素/空间.canvas",
+    "时空信息能量系统/要素/空间.md",
+    "时空信息能量系统/要素/财.canvas",
+    "时空信息能量系统/要素/财.md",
+    "时空信息能量系统/时空信息能量系统.canvas",
+    "时空信息能量系统/时空信息能量系统.md",
+    "时空信息能量系统/连接关系/运行.md",
+    "时空信息能量系统/连接关系/科技.md",
+    "时空信息能量系统/连接关系/科技.canvas",
+    "知行框架/知行框架.md",
+    "知行框架/连接关系/恰当的自由度.md",
+    "知行框架/连接关系/双层循环（Outer and Inner Loops）.md",
+    "知行框架/连接关系/任务式指挥（mission command）.md",
+    "知行框架/连接关系/控制论.md",
+    "知行框架/连接关系/黄金圈法则.md",
+    "知行框架/连接关系/戴明环 (PDCA).md",
+    "知行框架/连接关系/操控循环 (Steering Loop).md",
+    "知行框架/知行框架.canvas",
+    "知行框架/连接关系/系统论.md",
+    "知行框架/连接关系/信息论.md",
+    "知行框架/连接关系/易经精髓.md",
+    "AGENTS.md",
+    "知行框架/要素/连接关系.md",
+    "知行框架/要素/要素.md",
+    "README.md",
+    "CLAUDE.md",
+    "时空信息能量系统/要素/智能化.canvas",
+    "时空信息能量系统/要素/智能化.md",
+    "时空信息能量系统/要素/数字化.canvas"
+  ]
+}
