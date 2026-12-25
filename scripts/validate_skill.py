@@ -22,16 +22,17 @@
   高自由度前馈必填、验收可留空并沿用整体终态条件；
 - 验收条件是否可观察、是否含可执行信号与明确去向；
 - 全局转向条件 R1–R6（正常终止/异常终止/修正/重试/重新规划/升级）
-  是否齐全并用 = 或 ：定义；
+  是否依次齐全、R3–R6 是否保留括号标签并用 = 或 ：定义；
 - 五段是否各司其职：是什么是否包含输入/输出与调用方式，为什么写清
-  受益者/场景/问题/价值，约束只写边界与硬约束，规则只写整体规则与最佳实践，
-  跨章节是否有明显重复；
+  受益者/场景/问题/价值，约束只写边界与硬约束且不写转向去向，
+  规则只写整体规则与最佳实践且不写转向去向，跨章节是否有明显重复；
 - C 检查是否写明核对约束与规则（触碰约束→R2；违反规则→R3 或 R6）
   并记录事前判断与实际结果的偏差；
-- 资源引用是否存在、是否在“是什么”的“工具/资源”中列出，
+- 资源引用是否存在、是否在“是什么”的“工具/资源”（表格行或列表行）中列出，
   以及是否存在未引用文件；兼容 Windows 反斜杠/绝对路径；
-- 正文是否超过 500 行 / 约 5000 token 的拐点；另对含 frontmatter 的
-  总 token 发 WARN；
+- 是否残留模板占位符（跳过 fenced code block）；
+- 正文是否超过 500 行 / 约 5000 token 的拐点；正文未超但含 frontmatter 的
+  总 token 超限时发 WARN；
 - --check-scripts 时对 scripts/**/*.py 做 ast.parse 语法检查，不执行脚本。
 
 注意：本脚本是结构烟雾测试，不替代对语义质量的人工判断。
@@ -47,7 +48,7 @@
 退出码:
     0 通过（可能有警告）
     1 有错误，或使用 --strict 时存在警告
-    2 技能目录或 SKILL.md 无法读取
+    2 技能目录或 SKILL.md 无法读取（含非 UTF-8）
 """
 
 import argparse
@@ -167,13 +168,14 @@ GLOBAL_STEERING_LEGACY_RE = re.compile(
     r"^\s*(?:\*\*)?全局转向规则(?:\*\*)?\s*[：:]"
 )
 STEERING_BRANCHES = (
-    ("R1", "正常终止"),
-    ("R2", "异常终止"),
-    ("R3", "修正"),
-    ("R4", "重试"),
-    ("R5", "重新规划"),
-    ("R6", "升级"),
+    ("R1", "正常终止", ""),
+    ("R2", "异常终止", ""),
+    ("R3", "修正", "内层"),
+    ("R4", "重试", "内层"),
+    ("R5", "重新规划", "回外层 P"),
+    ("R6", "升级", "跳出双层循环"),
 )
+STEERING_DESTINATION_RE = re.compile(r"(?:→|->)\s*R[1-6]")
 BLANK_CELL_VALUES = ("", "-", "—", "无", "略", "留空", "（留空）", "(留空)")
 BENEFICIARY_MARKERS = (
     "用户",
@@ -539,7 +541,9 @@ def is_blank_cell(text: str) -> bool:
 
 
 def extract_dependency_refs(text: str) -> List[int]:
-    return [int(match) for match in re.findall(r"\d+", text)]
+    # 先去掉括号内说明，避免把“无（共 2 个输入）”里的注释数字当成依赖编号
+    cleaned = re.sub(r"[（(][^）)]*[）)]", "", text)
+    return [int(match) for match in re.findall(r"\d+", cleaned)]
 
 
 def check_global_steering_rules(
@@ -593,19 +597,46 @@ def check_global_steering_rules(
         return False
 
     ok = True
-    for code, name in STEERING_BRANCHES:
+    last_index = -1
+    for code, name, label in STEERING_BRANCHES:
+        display = f"{name}（{label}）" if label else name
         pattern = re.compile(rf"{code}\s*{re.escape(name)}")
-        matched_line = next(
-            (line for line in block_lines if pattern.search(line)), None
+        matched_at = next(
+            (
+                idx
+                for idx, line in enumerate(block_lines)
+                if pattern.search(line)
+            ),
+            None,
         )
-        if matched_line is None:
+        if matched_at is None:
             report.error(
-                f"### 流程 全局转向条件缺少 {code} {name}"
-                "（应包含 R1 正常终止、R2 异常终止、R3 修正、"
-                "R4 重试、R5 重新规划、R6 升级）"
+                f"### 流程 全局转向条件缺少 {code} {display}"
+                "（应依次包含 R1 正常终止、R2 异常终止、R3 修正（内层）、"
+                "R4 重试（内层）、R5 重新规划（回外层 P）、"
+                "R6 升级（跳出双层循环））"
             )
             ok = False
             continue
+        matched_line = block_lines[matched_at]
+        if matched_at < last_index:
+            report.error(
+                "### 流程 全局转向条件 R1–R6 顺序错误，应依次为 "
+                "R1 正常终止 → R2 异常终止 → R3 修正（内层）→ "
+                "R4 重试（内层）→ R5 重新规划（回外层 P）→ "
+                "R6 升级（跳出双层循环）"
+            )
+            ok = False
+        last_index = max(last_index, matched_at)
+        if label:
+            compact_line = re.sub(r"\s+", "", matched_line)
+            compact_label = re.sub(r"\s+", "", label)
+            if compact_label not in compact_line:
+                report.error(
+                    f"### 流程 全局转向条件 {code} {name} "
+                    f"未标注“（{label}）”"
+                )
+                ok = False
         match = pattern.search(matched_line)
         tail = matched_line[match.end():] if match else ""
         parts = re.split(r"[：:=]", tail, maxsplit=1)
@@ -622,10 +653,6 @@ def check_flow(
     lines: List[str], first_line_no: int, report: Report
 ) -> FlowResult:
     result = FlowResult()
-    if any("四环节映射" in line for line in lines):
-        report.warn(
-            "### 流程 表头已标注四环节，请删除“四环节映射”行"
-        )
     tables = parse_tables(lines, first_line_no)
 
     def has_columns(candidate: Table, names) -> bool:
@@ -1040,15 +1067,9 @@ def check_resources(
     for match in RESOURCE_RE.finditer(normalized_text):
         refs.add(match.group(0).rstrip("."))
 
-    tool_text = ""
-    for table in parse_tables(what_lines, 0):
-        for cells, _ in table.rows:
-            if cells and "工具/资源" in cells[0]:
-                tool_text = " | ".join(cells)
-                break
-        if tool_text:
-            break
-    tool_text = tool_text.replace("\\", "/")
+    tool_text = "\n".join(
+        line for line in what_lines if "工具/资源" in line
+    ).replace("\\", "/")
 
     for ref in sorted(refs):
         if not (skill_dir / ref).exists():
@@ -1178,6 +1199,11 @@ def check_constraints(lines: List[str], report: Report) -> None:
         report.warn("### 约束 未写明“边界”（哪些代价不能用来换取结果）")
     if "硬约束" not in text:
         report.warn("### 约束 未写明“硬约束”（无条件执行的整体限制）")
+    if STEERING_DESTINATION_RE.search(text):
+        report.warn(
+            "### 约束 含转向去向（→R2 等）；约束只写边界与硬约束，"
+            "核对与去向写在 C 检查与全局转向条件"
+        )
 
 
 def check_description(
@@ -1275,6 +1301,9 @@ def validate(
         return 2
     try:
         text = skill_md.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        print(f"[ERROR] 文件不是 UTF-8 编码，无法读取：{skill_md}：{exc}")
+        return 2
     except OSError as exc:
         print(f"[ERROR] 无法读取文件：{skill_md}：{exc}")
         return 2
@@ -1313,7 +1342,10 @@ def validate(
 
     check_description(description, report, allow_no_description)
 
-    markers = [marker for marker in PLACEHOLDER_MARKERS if marker in text]
+    unfenced_text = "\n".join(iter_unfenced(lines))
+    markers = [
+        marker for marker in PLACEHOLDER_MARKERS if marker in unfenced_text
+    ]
     if markers:
         report.error("存在未替换的模板占位：" + "、".join(markers))
 
@@ -1472,7 +1504,12 @@ def validate(
         if numbered:
             report.warn(
                 f"### 规则 含 {numbered} 条编号项；"
-                "按约定改为横杠列表（流程步骤保留编号）"
+                "规则应使用横杠列表（流程步骤保留编号）"
+            )
+        if STEERING_DESTINATION_RE.search("\n".join(content)):
+            report.warn(
+                "### 规则 含转向去向（→R3 等）；规则只写整体规则与最佳实践，"
+                "核对与去向写在 C 检查与全局转向条件"
             )
 
     check_duplicate_lines(section_contents, report)
@@ -1491,7 +1528,7 @@ def validate(
             f"正文约 {estimated_tokens} token，超过 {MAX_TOKENS} token 拐点；"
             "先查四环节，再给出拆分结论并复验"
         )
-    if total_tokens > MAX_TOKENS:
+    elif total_tokens > MAX_TOKENS:
         report.warn(
             f"总计约 {total_tokens} token（含 frontmatter），"
             f"超过 {MAX_TOKENS} token 拐点；请一并考虑 frontmatter 的上下文成本"
@@ -1643,6 +1680,7 @@ version: 1.0.0
 def _self_test_run(
     text_or_builder,
     extra_files=None,
+    strict=False,
     **validate_kwargs,
 ):
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -1657,10 +1695,11 @@ def _self_test_run(
             if callable(text_or_builder)
             else text_or_builder
         )
-        (root / "SKILL.md").write_text(text, encoding="utf-8")
+        data = text.encode("utf-8") if isinstance(text, str) else text
+        (root / "SKILL.md").write_bytes(data)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = validate(root, False, **validate_kwargs)
+            code = validate(root, strict, **validate_kwargs)
         return code, output.getvalue()
 
 
@@ -1675,12 +1714,14 @@ def run_self_tests() -> int:
         contains=None,
         code=None,
         extra_files=None,
+        strict=False,
         **validate_kwargs,
     ):
         try:
             actual_code, output = _self_test_run(
                 text_or_builder,
                 extra_files=extra_files,
+                strict=strict,
                 **validate_kwargs,
             )
         except Exception as exc:  # noqa: BLE001 - self-test reports crashes
@@ -1803,6 +1844,49 @@ def run_self_tests() -> int:
             "| 4. 交付（自由度：高） | 3 | 交付结果 | 输出报告 |  | "
             "通过→R1 正常终止 |",
             "| 4. 交付（自由度：高） | 3 | 交付结果 |  |  |  |",
+        ),
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-placeholder-in-fence",
+        base + "\n```text\n{{模板占位}}\n```\n",
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    what_table = (
+        "| 要素 | 说明 |\n"
+        "| --- | --- |\n"
+        "| 输入 | 用户请求 |\n"
+        "| 输出 | 技能目录与报告 |\n"
+        "| 角色 | 作者与评审者 |\n"
+        "| 调用方式 | 模型自动触发 |\n"
+        "| 工具/资源 | 无 |\n"
+        "| 状态 | 待处理 → 已交付 |"
+    )
+    what_bullets = (
+        "- 输入：用户请求\n"
+        "- 输出：技能目录与报告\n"
+        "- 角色：作者与评审者\n"
+        "- 调用方式：模型自动触发\n"
+        "- 工具/资源：`scripts/run.py`\n"
+        "- 状态：待处理 → 已交付"
+    )
+    check(
+        "valid-resource-bullet",
+        base.replace(what_table, what_bullets),
+        extra_files={"scripts/run.py": "print('ok')\n"},
+        expect_errors=0,
+        expect_warnings=0,
+        code=0,
+    )
+    check(
+        "valid-dependency-note",
+        base.replace(
+            "| 1. 准备（自由度：中） | 无 |",
+            "| 1. 准备（自由度：中） | 无（共 2 个输入） |",
         ),
         expect_errors=0,
         expect_warnings=0,
@@ -2191,6 +2275,117 @@ def run_self_tests() -> int:
         contains="总计约",
         code=0,
     )
+    check(
+        "defect-constraint-steering",
+        base.replace("- 边界：不写密钥", "- 边界：不写密钥（触碰→R2）"),
+        expect_errors=0,
+        expect_warnings=1,
+        contains="约束 含转向去向",
+        code=0,
+    )
+    check(
+        "defect-rule-steering",
+        base.replace(
+            "- 规则一：保持单一职责", "- 规则一：保持单一职责（违反→R3）"
+        ),
+        expect_errors=0,
+        expect_warnings=1,
+        contains="规则 含转向去向",
+        code=0,
+    )
+    check(
+        "defect-steering-order",
+        base.replace(
+            "- R1 正常终止：交付并结束\n"
+            "- R2 异常终止：停止并列出待确认问题\n",
+            "- R2 异常终止：停止并列出待确认问题\n"
+            "- R1 正常终止：交付并结束\n",
+        ),
+        expect_errors=1,
+        contains="顺序错误",
+        code=1,
+    )
+    check(
+        "defect-r3-unlabeled",
+        base.replace("- R3 修正（内层）：", "- R3 修正："),
+        expect_errors=1,
+        contains="未标注",
+        code=1,
+    )
+    check(
+        "defect-rules-numbered",
+        base.replace("- 规则一：保持单一职责", "1. 规则一：保持单一职责"),
+        expect_errors=0,
+        expect_warnings=1,
+        contains="横杠列表",
+        code=0,
+    )
+    check(
+        "defect-name-mismatch",
+        base.replace("name: demo", "name: other").replace("# demo", "# other"),
+        expect_errors=1,
+        expect_warnings=0,
+        contains="不一致",
+        code=1,
+    )
+    check(
+        "defect-dead-resource",
+        base,
+        extra_files={"references/dead.md": "x"},
+        expect_errors=1,
+        expect_warnings=0,
+        contains="未被正文引用",
+        code=1,
+    )
+    check(
+        "defect-h2-order",
+        base.replace("## 是什么", "## TMP")
+        .replace("## 为什么", "## 是什么")
+        .replace("## TMP", "## 为什么"),
+        expect_errors=1,
+        contains="二级标题顺序错误",
+        code=1,
+    )
+    check(
+        "defect-strict-warn",
+        base.replace("| 调用方式 | 模型自动触发 |\n", ""),
+        strict=True,
+        expect_errors=0,
+        expect_warnings=1,
+        code=1,
+    )
+    check(
+        "defect-non-utf8",
+        base.encode("utf-8") + b"\xff\xfe",
+        expect_errors=1,
+        contains="不是 UTF-8",
+        code=2,
+    )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        missing_out = io.StringIO()
+        with contextlib.redirect_stdout(missing_out):
+            missing_code = validate(Path(temp_dir) / "missing", False)
+        results.append(
+            (
+                "exit-2-missing-dir",
+                missing_code == 2 and "技能目录不存在" in missing_out.getvalue(),
+                missing_out.getvalue(),
+            )
+        )
+        empty_dir = Path(temp_dir) / "empty"
+        empty_dir.mkdir()
+        no_skill_out = io.StringIO()
+        with contextlib.redirect_stdout(no_skill_out):
+            no_skill_code = validate(empty_dir, False)
+        results.append(
+            (
+                "exit-2-missing-skill",
+                no_skill_code == 2
+                and "缺少 SKILL.md" in no_skill_out.getvalue(),
+                no_skill_out.getvalue(),
+            )
+        )
 
     passed = sum(1 for _, ok, _ in results if ok)
     for name, ok, detail in results:
